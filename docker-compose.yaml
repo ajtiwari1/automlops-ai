@@ -1,0 +1,171 @@
+
+services:
+
+  # ==========================================
+  # 1. POSTGRESQL DATABASE
+  # ==========================================
+  postgres:
+    image: postgres:16
+    container_name: automlops-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-automlops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-automlops_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-automlops}
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+
+  # ==========================================
+  # 2. S3 OBJECT STORAGE (SILO)
+  # ==========================================
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    container_name: automlops-minio
+    restart: unless-stopped
+
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+
+    command: server /data --console-address ":9001"
+
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+    volumes:
+      - minio_data:/data
+
+    healthcheck:
+      test: ["CMD", "silo", "healthcheck", "ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+
+  # ==========================================
+  # 3. AUTOMATIC S3 BUCKET INITIALIZATION
+  # ==========================================
+  minio-init:
+    image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    container_name: automlops-minio-init
+    restart: "no"
+
+    depends_on:
+      minio:
+        condition: service_healthy
+
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        silo alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        silo mb --ignore-existing local/automlops-datasets
+        silo mb --ignore-existing local/mlflow-artifacts
+        echo "S3 buckets initialized successfully"
+
+
+  # ==========================================
+  # 4. MLFLOW TRACKING SERVER
+  # ==========================================
+  mlflow:
+    build:
+      context: ./mlflow_setup
+      dockerfile: Dockerfile
+
+    container_name: automlops-mlflow
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-automlops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-automlops_dev}
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      AWS_DEFAULT_REGION: us-east-1
+
+    ports:
+      - "5001:5001"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+      minio-init:
+        condition: service_completed_successfully
+
+
+  # ==========================================
+  # 5. FASTAPI + MACHINE LEARNING APPLICATION
+  # ==========================================
+  api:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+
+    container_name: automlops-api
+    restart: unless-stopped
+
+    environment:
+      PROJECT_NAME: AutoMLOps-AI
+      ENVIRONMENT: development
+
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-automlops}:${POSTGRES_PASSWORD:-automlops_dev}@postgres:5432/${POSTGRES_DB:-automlops}
+
+      MLFLOW_TRACKING_URI: http://mlflow:5001
+      MLFLOW_EXPERIMENT_NAME: automlops-experiments
+
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+
+      DATASET_BUCKET: automlops-datasets
+
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+
+    ports:
+      - "8000:8000"
+
+    volumes:
+      - ./app:/app/app
+      - ./storage:/app/storage
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+      minio-init:
+        condition: service_completed_successfully
+
+      mlflow:
+        condition: service_started
+
+
+# ==========================================
+# 6. PERSISTENT VOLUMES
+# ==========================================
+volumes:
+  postgres_data:
+  minio_data:

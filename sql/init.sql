@@ -1,0 +1,1 @@
+CREATE DATABASE automlops_mlflow;
