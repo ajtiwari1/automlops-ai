@@ -25,3 +25,4 @@ httpx
 tenacity
 pytest
 pytest-asyncio
+xlrd
