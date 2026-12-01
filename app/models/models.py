@@ -1,0 +1,144 @@
+
+from sqlalchemy import (
+    Column,
+    String,
+    Integer,
+    Float,
+    DateTime,
+    ForeignKey,
+    Text,
+    JSON,
+    Boolean,
+    Index,
+)
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+
+from database import Base
+
+
+class DataSource(Base):
+    __tablename__ = "data_sources"
+
+    id = Column(String(36), primary_key=True)
+    name = Column(String(255), nullable=False)
+    source_type = Column(String(50), nullable=False)  # csv, excel, postgres
+    connection_config = Column(JSON, nullable=True)
+    status = Column(String(30), default="active")
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    datasets = relationship("Dataset", back_populates="data_source")
+
+
+class Dataset(Base):
+    __tablename__ = "datasets"
+
+    id = Column(String(36), primary_key=True)
+    name = Column(String(255), nullable=False)
+    file_name = Column(String(255), nullable=True)
+    file_type = Column(String(30), nullable=True)
+    storage_uri = Column(Text, nullable=False)
+
+    row_count = Column(Integer, nullable=True)
+    column_count = Column(Integer, nullable=True)
+    size_bytes = Column(Integer, nullable=True)
+
+    target_column = Column(String(255), nullable=True)
+    problem_type = Column(String(30), nullable=True)
+
+    data_source_id = Column(
+        String(36),
+        ForeignKey("data_sources.id"),
+        nullable=True
+    )
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    data_source = relationship("DataSource", back_populates="datasets")
+    workflows = relationship("Workflow", back_populates="dataset")
+
+
+class Workflow(Base):
+    __tablename__ = "workflows"
+
+    id = Column(String(36), primary_key=True)
+    name = Column(String(255), nullable=False)
+    status = Column(String(30), default="pending", index=True)
+
+    dataset_id = Column(
+        String(36),
+        ForeignKey("datasets.id"),
+        nullable=False
+    )
+
+    problem_type = Column(String(30), nullable=True)
+    configuration = Column(JSON, nullable=True)
+    result_summary = Column(JSON, nullable=True)
+    error_message = Column(Text, nullable=True)
+
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    dataset = relationship("Dataset", back_populates="workflows")
+    approvals = relationship("Approval", back_populates="workflow")
+    models = relationship("ModelRegistry", back_populates="workflow")
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+
+    id = Column(String(36), primary_key=True)
+
+    workflow_id = Column(
+        String(36),
+        ForeignKey("workflows.id"),
+        nullable=False
+    )
+
+    approval_type = Column(String(50), default="production_release")
+    status = Column(String(30), default="pending", index=True)
+
+    requested_by = Column(String(255), nullable=True)
+    reviewed_by = Column(String(255), nullable=True)
+    comments = Column(Text, nullable=True)
+
+    requested_at = Column(DateTime(timezone=True), server_default=func.now())
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
+
+    workflow = relationship("Workflow", back_populates="approvals")
+
+
+class ModelRegistry(Base):
+    __tablename__ = "model_registry"
+
+    id = Column(String(36), primary_key=True)
+
+    workflow_id = Column(
+        String(36),
+        ForeignKey("workflows.id"),
+        nullable=False
+    )
+
+    model_name = Column(String(255), nullable=False)
+    version = Column(Integer, nullable=False)
+
+    algorithm = Column(String(100), nullable=False)
+    problem_type = Column(String(30), nullable=False)
+
+    mlflow_run_id = Column(String(100), nullable=True)
+    mlflow_model_uri = Column(Text, nullable=True)
+    artifact_uri = Column(Text, nullable=True)
+
+    metrics = Column(JSON, nullable=True)
+
+    stage = Column(String(30), default="candidate", index=True)
+    is_champion = Column(Boolean, default=False)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    workflow = relationship("Workflow", back_populates="models")
+
+    __table_args__ = (
+        Index("ix_model_name_version", "model_name", "version", unique=True),
+    )
