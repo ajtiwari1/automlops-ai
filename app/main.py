@@ -14,6 +14,17 @@ from services.mlflow_service import (
     check_mlflow,
     get_or_create_experiment,
 )
+from fastapi import Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from database import get_db
+from orchestrator.workflow import data_analyst_workflow
+from services.analysis_service import (
+    save_analysis_report,
+    get_latest_analysis,
+    get_all_analyses,
+)
+from models import Dataset
 
 
 app = FastAPI(
@@ -108,4 +119,106 @@ def database_status():
         "tables": tables,
     }
 
+@app.post("/api/v1/analysis/{dataset_id}")
+def run_dataset_analysis(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+    # Verify dataset exists
+    dataset = db.query(Dataset).filter(
+        Dataset.id == dataset_id
+    ).first()
+
+    if not dataset:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found"
+        )
+
+    try:
+        result = data_analyst_workflow.invoke({
+            "dataset_id": dataset_id,
+            "errors": []
+        })
+
+        report = result.get("report")
+
+        if not report:
+            raise HTTPException(
+                status_code=500,
+                detail="Analysis workflow did not generate a report"
+            )
+
+        # Convert Pydantic model to dictionary if necessary
+        if hasattr(report, "model_dump"):
+            report = report.model_dump()
+
+        analysis = save_analysis_report(
+            db=db,
+            dataset_id=dataset_id,
+            report=report
+        )
+
+        return {
+            "analysis_id": analysis.id,
+            "dataset_id": dataset_id,
+            "status": analysis.status,
+            "report": analysis.report,
+            "created_at": analysis.created_at
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Dataset analysis failed: {str(e)}"
+        )
+
+@app.get("/api/v1/analysis/{dataset_id}")
+def fetch_dataset_analysis(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+    analysis = get_latest_analysis(
+        db=db,
+        dataset_id=dataset_id
+    )
+
+    if not analysis:
+        raise HTTPException(
+            status_code=404,
+            detail="No analysis report found for this dataset"
+        )
+
+    return {
+        "analysis_id": analysis.id,
+        "dataset_id": analysis.dataset_id,
+        "status": analysis.status,
+        "report": analysis.report,
+        "created_at": analysis.created_at
+    }
+@app.get("/api/v1/analysis/{dataset_id}/history")
+def fetch_analysis_history(
+    dataset_id: str,
+    db: Session = Depends(get_db)
+):
+    analyses = get_all_analyses(
+        db=db,
+        dataset_id=dataset_id
+    )
+
+    return {
+        "dataset_id": dataset_id,
+        "total_analyses": len(analyses),
+        "analyses": [
+            {
+                "analysis_id": item.id,
+                "status": item.status,
+                "created_at": item.created_at
+            }
+            for item in analyses
+        ]
+    }
 app.include_router(dataset_router)

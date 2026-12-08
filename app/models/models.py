@@ -15,7 +15,8 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
 from database import Base
-
+import uuid
+from datetime import datetime, timezone
 
 class DataSource(Base):
     __tablename__ = "data_sources"
@@ -141,4 +142,37 @@ class ModelRegistry(Base):
 
     __table_args__ = (
         Index("ix_model_name_version", "model_name", "version", unique=True),
+    )
+
+class DatasetAnalysis(Base):
+    __tablename__ = "dataset_analyses"
+
+    id = Column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4())
+    )
+
+    dataset_id = Column(
+        String(36),
+        ForeignKey("datasets.id"),
+        nullable=False,
+        index=True
+    )
+
+    status = Column(
+        String(30),
+        nullable=False,
+        default="completed"
+    )
+
+    report = Column(
+        JSON,
+        nullable=False
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False
     )

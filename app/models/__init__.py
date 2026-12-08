@@ -4,6 +4,7 @@ from .models import (
     Dataset,
     ModelRegistry,
     Workflow,
+    DatasetAnalysis,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "Dataset",
     "ModelRegistry",
     "Workflow",
+    "DatasetAnalysis",
 ]

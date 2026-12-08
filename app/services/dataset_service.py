@@ -10,6 +10,10 @@ from sqlalchemy.orm import Session
 from models import Dataset
 from services.storage import s3_client
 from config import settings
+import os
+import boto3
+from urllib.parse import urlparse
+from config import settings
 
 
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
@@ -126,3 +130,44 @@ async def upload_dataset(
         raise
     finally:
         await file.close()
+
+
+
+
+
+s3_client = boto3.client(
+    "s3",
+    endpoint_url=settings.minio_endpoint,
+    aws_access_key_id=settings.minio_access_key,
+    aws_secret_access_key=settings.minio_secret_key,
+    region_name="us-east-1",
+)
+
+
+def download_dataset(storage_uri: str) -> str:
+    """
+    Download an uploaded dataset from S3/MinIO.
+    Returns the local file path.
+    """
+
+    parsed_uri = urlparse(storage_uri)
+
+    bucket_name = parsed_uri.netloc
+    object_key = parsed_uri.path.lstrip("/")
+
+    if not bucket_name or not object_key:
+        raise ValueError("Invalid dataset storage URI")
+
+    local_dir = "/tmp/automlops/datasets"
+    os.makedirs(local_dir, exist_ok=True)
+
+    file_name = os.path.basename(object_key)
+    local_path = os.path.join(local_dir, file_name)
+
+    s3_client.download_file(
+        bucket_name,
+        object_key,
+        local_path
+    )
+
+    return local_path

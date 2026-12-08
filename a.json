@@ -1,0 +1,373 @@
+{
+  "analysis_id": "895d0b9f-f4e5-4254-9523-d1fb21ae3cc6",
+  "dataset_id": "c390d05a-a2b3-4eed-9066-f9ae0a754e2e",
+  "status": "completed",
+  "report": {
+    "dataset_id": "c390d05a-a2b3-4eed-9066-f9ae0a754e2e",
+    "data_quality": {
+      "row_count": 100,
+      "column_count": 13,
+      "duplicate_rows": 0,
+      "total_missing_values": 42,
+      "quality_issues": [
+        "Age in Years has 3 missing values (3.0%).",
+        "Annual Income ($) has 4 missing values (4.0%).",
+        "Customer Rating (1-5) has 5 missing values (5.0%).",
+        "Notes - optional has 30 missing values (30.0%)."
+      ],
+      "columns": [
+        {
+          "column_name": "Customer ID#",
+          "column_type": "identifier",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 100,
+          "is_high_cardinality": true,
+          "is_pii_candidate": true
+        },
+        {
+          "column_name": "Full Name (as entered)",
+          "column_type": "categorical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 100,
+          "is_high_cardinality": true,
+          "is_pii_candidate": true
+        },
+        {
+          "column_name": "Age in Years",
+          "column_type": "numerical",
+          "missing_count": 3,
+          "missing_percentage": 3,
+          "unique_values": 39,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Annual Income ($)",
+          "column_type": "numerical",
+          "missing_count": 4,
+          "missing_percentage": 4,
+          "unique_values": 96,
+          "is_high_cardinality": true,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Region / Area",
+          "column_type": "categorical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 4,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Preferred Channel",
+          "column_type": "categorical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 3,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Product Category",
+          "column_type": "categorical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 4,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Order Date",
+          "column_type": "datetime",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 93,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Units Sold",
+          "column_type": "numerical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 11,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Revenue (USD)",
+          "column_type": "numerical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 100,
+          "is_high_cardinality": true,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Customer Rating (1-5)",
+          "column_type": "numerical",
+          "missing_count": 5,
+          "missing_percentage": 5,
+          "unique_values": 38,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Subscribed?",
+          "column_type": "categorical",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 2,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        },
+        {
+          "column_name": "Notes - optional",
+          "column_type": "categorical",
+          "missing_count": 30,
+          "missing_percentage": 30,
+          "unique_values": 3,
+          "is_high_cardinality": false,
+          "is_pii_candidate": false
+        }
+      ]
+    },
+    "ml_readiness": {
+      "readiness_status": "needs_target_selection",
+      "recommended_problem_types": [
+        "regression",
+        "multiclass_classification",
+        "binary_classification"
+      ],
+      "excluded_columns": [
+        "Customer ID#",
+        "Full Name (as entered)"
+      ],
+      "target_candidates": [
+        "Age in Years",
+        "Annual Income ($)",
+        "Region / Area",
+        "Preferred Channel",
+        "Product Category",
+        "Units Sold",
+        "Revenue (USD)",
+        "Customer Rating (1-5)",
+        "Subscribed?",
+        "Notes - optional"
+      ],
+      "recommendations": [
+        "Dataset has fewer than 1000 rows. Use cross-validation and avoid overly complex models.",
+        "Review excluded identifier and potential PII columns before model training.",
+        "Missing-value imputation should be considered before model training."
+      ]
+    },
+    "profile": {
+      "row_count": 100,
+      "column_count": 13,
+      "duplicate_rows": 0,
+      "columns": {
+        "Customer ID#": {
+          "column_type": "identifier",
+          "data_type": "str",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 100,
+          "high_cardinality": true
+        },
+        "Full Name (as entered)": {
+          "column_type": "categorical",
+          "data_type": "str",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 100,
+          "high_cardinality": true,
+          "top_values": {
+            "Customer 1": 1,
+            "Customer 2": 1,
+            "Customer 3": 1,
+            "Customer 4": 1,
+            "Customer 5": 1
+          }
+        },
+        "Age in Years": {
+          "column_type": "numerical",
+          "data_type": "float64",
+          "missing_count": 3,
+          "missing_percentage": 3,
+          "unique_values": 39,
+          "high_cardinality": false,
+          "statistics": {
+            "mean": 45.18556701030928,
+            "median": 45,
+            "std": 14.08702853167529,
+            "min": 21,
+            "max": 68
+          },
+          "outliers": {
+            "count": 0,
+            "lower_bound": -2,
+            "upper_bound": 94
+          }
+        },
+        "Annual Income ($)": {
+          "column_type": "numerical",
+          "data_type": "float64",
+          "missing_count": 4,
+          "missing_percentage": 4,
+          "unique_values": 96,
+          "high_cardinality": true,
+          "statistics": {
+            "mean": 85876.23958333333,
+            "median": 87059.5,
+            "std": 34606.892322269465,
+            "min": 25920,
+            "max": 149513
+          },
+          "outliers": {
+            "count": 0,
+            "lower_bound": -19482.375,
+            "upper_bound": 191462.625
+          }
+        },
+        "Region / Area": {
+          "column_type": "categorical",
+          "data_type": "str",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 4,
+          "high_cardinality": false,
+          "top_values": {
+            "South": 34,
+            "East": 24,
+            "North": 22,
+            "West": 20
+          }
+        },
+        "Preferred Channel": {
+          "column_type": "categorical",
+          "data_type": "str",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 3,
+          "high_cardinality": false,
+          "top_values": {
+            "Online": 42,
+            "Partner": 34,
+            "Retail": 24
+          }
+        },
+        "Product Category": {
+          "column_type": "categorical",
+          "data_type": "str",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 4,
+          "high_cardinality": false,
+          "top_values": {
+            "Headphones": 28,
+            "Laptop": 25,
+            "Monitor": 24,
+            "Keyboard": 23
+          }
+        },
+        "Order Date": {
+          "column_type": "datetime",
+          "data_type": "datetime64[us]",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 93,
+          "high_cardinality": false
+        },
+        "Units Sold": {
+          "column_type": "numerical",
+          "data_type": "int64",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 11,
+          "high_cardinality": false,
+          "statistics": {
+            "mean": 6.38,
+            "median": 6.5,
+            "std": 3.0741016590381345,
+            "min": 1,
+            "max": 11
+          },
+          "outliers": {
+            "count": 0,
+            "lower_bound": -3.5,
+            "upper_bound": 16.5
+          }
+        },
+        "Revenue (USD)": {
+          "column_type": "numerical",
+          "data_type": "float64",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 100,
+          "high_cardinality": true,
+          "statistics": {
+            "mean": 1310.3452,
+            "median": 1461.355,
+            "std": 755.1057735425769,
+            "min": 38.44,
+            "max": 2497.78
+          },
+          "outliers": {
+            "count": 0,
+            "lower_bound": -1442.8625,
+            "upper_bound": 3985.2174999999997
+          }
+        },
+        "Customer Rating (1-5)": {
+          "column_type": "numerical",
+          "data_type": "float64",
+          "missing_count": 5,
+          "missing_percentage": 5,
+          "unique_values": 38,
+          "high_cardinality": false,
+          "statistics": {
+            "mean": 2.9757894736842103,
+            "median": 3,
+            "std": 1.1056639277667575,
+            "min": 1,
+            "max": 5
+          },
+          "outliers": {
+            "count": 0,
+            "lower_bound": -0.32499999999999885,
+            "upper_bound": 6.274999999999999
+          }
+        },
+        "Subscribed?": {
+          "column_type": "categorical",
+          "data_type": "str",
+          "missing_count": 0,
+          "missing_percentage": 0,
+          "unique_values": 2,
+          "high_cardinality": false,
+          "top_values": {
+            "No": 51,
+            "Yes": 49
+          }
+        },
+        "Notes - optional": {
+          "column_type": "categorical",
+          "data_type": "str",
+          "missing_count": 30,
+          "missing_percentage": 30,
+          "unique_values": 3,
+          "high_cardinality": false,
+          "top_values": {
+            "Requested callback": 29,
+            "New customer": 25,
+            "Repeat customer": 16
+          }
+        }
+      }
+    }
+  },
+  "created_at": "2026-12-02T05:19:04.782685+00:00"
+}
