@@ -5,6 +5,9 @@ from .models import (
     ModelRegistry,
     Workflow,
     DatasetAnalysis,
+    TargetSelection,
+    TrainingRun,
+    ModelCandidate,
 )
 
 __all__ = [
@@ -14,4 +17,7 @@ __all__ = [
     "ModelRegistry",
     "Workflow",
     "DatasetAnalysis",
+    "TargetSelection",
+    "TrainingRun",
+    "ModelCandidate",
 ]

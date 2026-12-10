@@ -176,3 +176,139 @@ class DatasetAnalysis(Base):
         default=lambda: datetime.now(timezone.utc),
         nullable=False
     )
+
+class TargetSelection(Base):
+    __tablename__ = "target_selections"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+
+    dataset_id = Column(
+        String(36),
+        ForeignKey("datasets.id"),
+        nullable=False,
+        index=True
+    )
+
+    target_column = Column(String(255), nullable=False)
+
+    problem_type = Column(String(50), nullable=False)
+
+    status = Column(String(30), default="selected", nullable=False)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+
+
+class TrainingRun(Base):
+    __tablename__ = "training_runs"
+
+    id = Column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4())
+    )
+
+    dataset_id = Column(
+        String(36),
+        ForeignKey("datasets.id"),
+        nullable=False,
+        index=True
+    )
+
+    selection_id = Column(
+        String(36),
+        ForeignKey("target_selections.id"),
+        nullable=False
+    )
+
+    status = Column(
+        String(30),
+        nullable=False,
+        default="completed",
+        index=True
+    )
+
+    target_column = Column(String(255), nullable=False)
+    problem_type = Column(String(50), nullable=False)
+
+    best_algorithm = Column(String(100), nullable=True)
+
+    training_rows = Column(Integer, nullable=True)
+    testing_rows = Column(Integer, nullable=True)
+    cv_folds = Column(Integer, nullable=True)
+
+    training_report = Column(JSON, nullable=False)
+    mlflow_runs = Column(JSON, nullable=True)
+
+    error_message = Column(Text, nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True
+    )
+
+
+class ModelCandidate(Base):
+    __tablename__ = "model_candidates"
+
+    id = Column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid.uuid4())
+    )
+
+    training_run_id = Column(
+        String(36),
+        ForeignKey("training_runs.id"),
+        nullable=False,
+        index=True
+    )
+
+    algorithm = Column(String(100), nullable=False)
+
+    rank = Column(Integer, nullable=False)
+
+    cv_score_mean = Column(Float, nullable=False)
+    cv_score_std = Column(Float, nullable=False)
+
+    cv_metric = Column(String(100), nullable=False)
+
+    test_metrics = Column(JSON, nullable=True)
+
+    mlflow_run_id = Column(String(100), nullable=True)
+
+    is_champion = Column(Boolean, default=False, nullable=False)
+
+    approval_status = Column(
+        String(30),
+        default="pending",
+        nullable=False,
+        index=True
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )
+    reviewed_by = Column(String(255), nullable=True)
+
+    reviewed_at = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_training_run_algorithm",
+            "training_run_id",
+            "algorithm",
+            unique=True
+        ),
+    )
+

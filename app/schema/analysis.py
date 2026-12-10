@@ -1,6 +1,6 @@
 
 from typing import Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field,field_validator
 
 
 class ColumnAnalysis(BaseModel):
@@ -12,7 +12,16 @@ class ColumnAnalysis(BaseModel):
     is_high_cardinality: bool = False
     is_pii_candidate: bool = False
 
+class TargetDetail(BaseModel):
+    column_name: str
+    problem_type: str
+    unique_values: int
+    missing_count: int
+    reason: str
 
+class TargetSelectionRequest(BaseModel):
+    target_column: str
+    problem_type: str
 class DataQualityReport(BaseModel):
     row_count: int
     column_count: int
@@ -35,3 +44,63 @@ class DataAnalystReport(BaseModel):
     data_quality: DataQualityReport
     ml_readiness: MLReadinessReport
     profile: dict[str, Any]
+    target_details: list[TargetDetail] = Field(default_factory=list)
+
+
+class MLTrainingPlan(BaseModel):
+    dataset_id: str
+
+    target_column: str
+    problem_type: str
+
+    feature_columns: list[str] = Field(default_factory=list)
+
+    numerical_features: list[str] = Field(default_factory=list)
+    categorical_features: list[str] = Field(default_factory=list)
+
+    excluded_columns: list[str] = Field(default_factory=list)
+
+    algorithms: list[str] = Field(default_factory=list)
+
+    validation_strategy: str
+
+    preprocessing_steps: list[str] = Field(default_factory=list)
+
+    evaluation_metrics: list[str] = Field(default_factory=list)
+
+    recommendations: list[str] = Field(default_factory=list)
+    cv_folds: int
+    training_rows: int
+    dropped_target_rows: int
+
+    class_distribution: dict[str, int] = Field(
+        default_factory=dict
+    )
+
+
+class ModelApprovalRequest(BaseModel):
+    decision: str
+    reviewed_by: str
+    comments: str | None = None
+
+    @field_validator("decision")
+    @classmethod
+    def validate_decision(cls, value):
+        allowed = ["approved", "rejected"]
+
+        if value not in allowed:
+            raise ValueError(
+                "Decision must be either 'approved' or 'rejected'."
+            )
+
+        return value
+
+    @field_validator("reviewed_by")
+    @classmethod
+    def validate_reviewer(cls, value):
+        value = value.strip()
+
+        if not value:
+            raise ValueError("reviewed_by cannot be empty.")
+
+        return value

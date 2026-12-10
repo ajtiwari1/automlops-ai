@@ -313,6 +313,7 @@ def generate_report_node(state: DataAnalystState):
             **state["ml_readiness"]
         ),
         profile=state["profile"],
+        target_details=state.get("target_details", []),
     )
 
     return {
