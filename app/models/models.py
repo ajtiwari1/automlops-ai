@@ -281,6 +281,8 @@ class ModelCandidate(Base):
     test_metrics = Column(JSON, nullable=True)
 
     mlflow_run_id = Column(String(100), nullable=True)
+    model_id = Column(String(100), nullable=True)
+    model_uri = Column(String(500), nullable=True)
 
     is_champion = Column(Boolean, default=False, nullable=False)
 
@@ -312,3 +314,43 @@ class ModelCandidate(Base):
         ),
     )
 
+
+class Deployment(Base):
+    __tablename__ = "deployments"
+
+    id = Column(String(36), primary_key=True)
+
+    registry_id = Column(
+        String(36),
+        ForeignKey("model_registry.id"),
+        nullable=False,
+        index=True
+    )
+
+    deployment_name = Column(String(255), nullable=False)
+    environment = Column(String(50), default="development")
+
+    status = Column(
+        String(30),
+        default="pending",
+        nullable=False,
+        index=True
+    )
+
+    container_image = Column(String(500), nullable=True)
+    endpoint_url = Column(String(500), nullable=True)
+    host_port = Column(Integer, nullable=True)
+
+    configuration = Column(JSON, nullable=True)
+    error_message = Column(Text, nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now()
+    )

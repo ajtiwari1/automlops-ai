@@ -103,18 +103,27 @@ def log_training_results(
                 "training_status": "completed",
             })
 
-            # Save trained sklearn pipeline
-            mlflow.sklearn.log_model(
+            # MLflow 3: Log a named model and capture its identity
+            model_info = mlflow.sklearn.log_model(
                 sk_model=model,
-                artifact_path="model",
+                name="model",
                 serialization_format="cloudpickle",
             )
 
             run_id = mlflow.active_run().info.run_id
 
+            model_id = model_info.model_id
+
+            model_uri = (
+                model_info.model_uri
+                or f"models:/{model_id}"
+            )
+
             logged_runs.append({
                 "algorithm": algorithm,
                 "run_id": run_id,
+                "model_id": model_id,
+                "model_uri": model_uri,
                 "status": "logged",
             })
 

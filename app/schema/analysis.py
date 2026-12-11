@@ -104,3 +104,29 @@ class ModelApprovalRequest(BaseModel):
             raise ValueError("reviewed_by cannot be empty.")
 
         return value
+
+
+class ModelReleaseRequest(BaseModel):
+    candidate_id: str
+    requested_by: str
+    comments: str | None = None
+
+    @field_validator("candidate_id")
+    @classmethod
+    def validate_candidate_id(cls, value):
+        value = value.strip()
+
+        if not value:
+            raise ValueError("candidate_id cannot be empty.")
+
+        return value
+
+    @field_validator("requested_by")
+    @classmethod
+    def validate_requested_by(cls, value):
+        value = value.strip()
+
+        if not value:
+            raise ValueError("requested_by cannot be empty.")
+
+        return value

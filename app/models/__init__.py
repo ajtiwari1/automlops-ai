@@ -8,6 +8,7 @@ from .models import (
     TargetSelection,
     TrainingRun,
     ModelCandidate,
+    Deployment,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "TargetSelection",
     "TrainingRun",
     "ModelCandidate",
+    "Deployment",
 ]
