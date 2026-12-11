@@ -32,7 +32,7 @@ from sklearn.metrics import (
     mean_squared_error,
     r2_score,
 )
-
+from ml_engine.drift_baseline import generate_drift_baseline
 
 def build_preprocessor(numerical_features, categorical_features):
     numerical_pipeline = Pipeline(
@@ -218,6 +218,8 @@ def train_models(df, training_plan):
         random_state=42,
         stratify=stratify,
     )
+    # Generate reference statistics from training features only
+    drift_baseline = generate_drift_baseline(X_train)
 
     if problem_type == "regression":
         cv_folds = min(5, len(X_train))
@@ -338,4 +340,5 @@ def train_models(df, training_plan):
         "selection_metric": scoring,
         "best_algorithm": successful_results[0]["algorithm"],
         "model_results": results,
+        "_drift_baseline": drift_baseline
     }, trained_models

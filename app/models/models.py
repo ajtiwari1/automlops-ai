@@ -354,3 +354,38 @@ class Deployment(Base):
         server_default=func.now(),
         onupdate=func.now()
     )
+    # Prediction monitoring metrics
+    request_count = Column(
+        Integer,
+        default=0,
+        nullable=False
+    )
+
+    success_count = Column(
+        Integer,
+        default=0,
+        nullable=False
+    )
+
+    failure_count = Column(
+        Integer,
+        default=0,
+        nullable=False
+    )
+
+    total_latency_ms = Column(
+        Float,
+        default=0.0,
+        nullable=False
+    )
+
+    avg_latency_ms = Column(
+        Float,
+        default=0.0,
+        nullable=False
+    )
+
+    last_prediction_at = Column(
+        DateTime(timezone=True),
+        nullable=True
+    )

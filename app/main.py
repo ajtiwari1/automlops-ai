@@ -53,7 +53,10 @@ from datetime import datetime, timezone
 from services.deployment_service import create_deployment,check_deployment_health
 from schema.deployment_schema import DeploymentRequest
 from models import Deployment
+import time
 
+from services.prediction_monitoring_service import record_prediction
+from services.mlflow_tracing_service import log_prediction_trace
 
 app = FastAPI(
     title=settings.project_name,
@@ -472,7 +475,8 @@ def train_dataset_models(
             dataset_id=dataset_id,
             training_plan=plan,
             report=report,
-            trained_models=trained_models
+            trained_models=trained_models,
+            drift_baseline=report.get("_drift_baseline", {})
         )
 
         # 6. Persist training results in PostgreSQL
@@ -993,6 +997,8 @@ def predict_using_deployment(
 
     health_base_url = "http://model-serving:8001"
 
+    start_time = time.perf_counter()
+
     try:
         response = requests.post(
             f"{health_base_url}/predict",
@@ -1002,18 +1008,61 @@ def predict_using_deployment(
 
         response.raise_for_status()
 
-        return {
-            "status": "success",
-            "deployment_id": deployment.id,
-            "deployment_name": deployment.deployment_name,
-            "prediction_result": response.json()
-        }
+        prediction_result = response.json()
 
-    except requests.RequestException as exc:
+    except (requests.RequestException, ValueError) as exc:
+        log_prediction_trace(
+            deployment_id=deployment.id,
+            model_uri=deployment.configuration.get("model_uri", "unknown"),
+            latency_ms=latency_ms,
+            success=False,
+            error_message=str(exc)
+        )
+
+        latency_ms = (
+            time.perf_counter() - start_time
+        ) * 1000
+
+        record_prediction(
+            db=db,
+            deployment=deployment,
+            latency_ms=latency_ms,
+            success=False
+        )
+
         raise HTTPException(
             status_code=502,
             detail=f"Model serving request failed: {str(exc)}"
         )
+
+    latency_ms = (
+        time.perf_counter() - start_time
+    ) * 1000
+
+    monitoring = record_prediction(
+        db=db,
+        deployment=deployment,
+        latency_ms=latency_ms,
+        success=True
+    )
+    log_prediction_trace(
+        deployment_id=deployment.id,
+        model_uri=deployment.configuration.get("model_uri", "unknown"),
+        latency_ms=latency_ms,
+        success=True,
+        prediction_count=prediction_result.get("prediction_count", 0)
+    )
+
+    return {
+        "status": "success",
+        "deployment_id": deployment.id,
+        "deployment_name": deployment.deployment_name,
+        "prediction_result": prediction_result,
+        "monitoring": {
+            **monitoring,
+            "last_latency_ms": round(latency_ms, 2)
+        }
+    }
 
 @app.get("/api/v1/deployments/{deployment_id}")
 def get_deployment_details(
@@ -1121,5 +1170,48 @@ def start_deployment(
         "deployment_name": deployment.deployment_name,
         "deployment_status": deployment.status,
         "message": "Deployment reactivated. Health check required."
+    }
+@app.get("/api/v1/deployments/{deployment_id}/monitoring")
+def get_deployment_monitoring(
+    deployment_id: str,
+    db: Session = Depends(get_db)
+):
+    deployment = (
+        db.query(Deployment)
+        .filter(Deployment.id == deployment_id)
+        .first()
+    )
+
+    if not deployment:
+        raise HTTPException(
+            status_code=404,
+            detail="Deployment not found."
+        )
+
+    total_requests = deployment.request_count
+
+    success_rate = (
+        deployment.success_count / total_requests * 100
+        if total_requests > 0
+        else 0
+    )
+
+    return {
+        "deployment_id": deployment.id,
+        "deployment_name": deployment.deployment_name,
+        "deployment_status": deployment.status,
+        "monitoring": {
+            "request_count": deployment.request_count,
+            "success_count": deployment.success_count,
+            "failure_count": deployment.failure_count,
+            "success_rate_percentage": round(success_rate, 2),
+            "total_latency_ms": round(
+                deployment.total_latency_ms, 2
+            ),
+            "avg_latency_ms": round(
+                deployment.avg_latency_ms, 2
+            ),
+            "last_prediction_at": deployment.last_prediction_at
+        }
     }
 app.include_router(dataset_router)

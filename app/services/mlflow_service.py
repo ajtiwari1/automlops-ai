@@ -5,6 +5,9 @@ import mlflow.sklearn
 from mlflow.tracking import MlflowClient
 
 from config import settings
+import json
+import tempfile
+import os
 
 
 mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
@@ -37,6 +40,7 @@ def log_training_results(
     training_plan: dict,
     report: dict,
     trained_models: dict,
+    drift_baseline: dict={},
 ):
     experiment_id = get_or_create_experiment()
 
@@ -54,6 +58,26 @@ def log_training_results(
             experiment_id=experiment_id,
             run_name=f"{algorithm}-{dataset_id[:8]}",
         ):
+            with tempfile.TemporaryDirectory() as temp_dir:
+
+                baseline_path = os.path.join(
+                    temp_dir,
+                    "drift_baseline.json"
+                )
+
+                with open(baseline_path, "w") as file:
+                    json.dump(
+                        drift_baseline,
+                        file,
+                        indent=2,
+                        allow_nan=False
+                    )
+
+                mlflow.log_artifact(
+                    baseline_path,
+                    artifact_path="drift"
+                )
+
 
             # Log model parameters
             estimator = model.named_steps["model"]
