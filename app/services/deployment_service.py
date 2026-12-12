@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from models import ModelRegistry, Deployment
+from config import settings
 import requests
 
 def validate_deployment_port(
@@ -124,7 +125,7 @@ def check_deployment_health(db: Session, deployment_id: str):
     if deployment.endpoint_url.startswith(
         ("http://localhost", "http://127.0.0.1")
     ):
-        health_base_url = "http://model-serving:8001"
+        health_base_url = settings.model_serving_url.rstrip("/")
     else:
         health_base_url = deployment.endpoint_url.rstrip("/")
 
@@ -178,5 +179,4 @@ def check_deployment_health(db: Session, deployment_id: str):
         raise ValueError(
             f"Deployment health check failed: {str(exc)}"
         )
-
 

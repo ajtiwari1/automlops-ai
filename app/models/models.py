@@ -389,3 +389,33 @@ class Deployment(Base):
         DateTime(timezone=True),
         nullable=True
     )
+
+class DriftReport(Base):
+    __tablename__ = "drift_reports"
+
+    id = Column(String(36), primary_key=True)
+
+    deployment_id = Column(
+        String(36),
+        ForeignKey("deployments.id"),
+        nullable=False,
+        index=True
+    )
+
+    model_id = Column(String(255), nullable=True)
+
+    status = Column(String(40), nullable=False, index=True)
+
+    average_psi = Column(Float, nullable=False, default=0.0)
+
+    drifted_features = Column(JSON, nullable=True)
+
+    feature_results = Column(JSON, nullable=True)
+
+    production_rows = Column(Integer, nullable=False)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False
+    )

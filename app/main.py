@@ -1,8 +1,9 @@
 
-from fastapi import FastAPI, HTTPException
+import logging
+from secrets import compare_digest
+
+from fastapi import Depends, FastAPI, HTTPException
 from api.dataset_routes import router as dataset_router
-import uuid
-import mlflow
 import requests
 from config import settings
 from database import (
@@ -16,8 +17,10 @@ from services.mlflow_service import (
     check_mlflow,
     get_or_create_experiment,
 )
-from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 from database import get_db
 from orchestrator.workflow import data_analyst_workflow
@@ -28,6 +31,7 @@ from services.analysis_service import (
 )
 
 from schema.analysis import TargetSelectionRequest,ModelApprovalRequest,ModelReleaseRequest
+from schema.prediction_schema import PredictionRequest
 from agents.release_agent import create_release_workflow
 
 
@@ -57,6 +61,16 @@ import time
 
 from services.prediction_monitoring_service import record_prediction
 from services.mlflow_tracing_service import log_prediction_trace
+from services.drift_monitoring_service import (
+    MIN_DRIFT_SAMPLE_SIZE,
+    get_deployment_drift_history,
+    save_drift_report,
+)
+from services.drift_baseline_service import load_drift_baseline
+from ml_engine.drift_detector import detect_dataset_drift
+import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title=settings.project_name,
@@ -64,9 +78,55 @@ app = FastAPI(
     version="0.1.0",
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def protect_api_routes(request: Request, call_next):
+    if (
+        request.url.path.startswith("/api/")
+        and settings.environment.lower() != "development"
+    ):
+        authorization = request.headers.get("authorization", "")
+        scheme, separator, supplied_token = authorization.partition(" ")
+        expected_token = settings.api_access_token or ""
+        if (
+            scheme.lower() != "bearer"
+            or not separator
+            or not compare_digest(
+                supplied_token.encode("utf-8"),
+                expected_token.encode("utf-8"),
+            )
+        ):
+            return JSONResponse(
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+                content={"detail": "Not authenticated"},
+            )
+
+    return await call_next(request)
+
 
 @app.on_event("startup")
 def startup_event():
+    if (
+        settings.environment.lower() != "development"
+        and not settings.api_access_token
+    ):
+        raise RuntimeError(
+            "API_ACCESS_TOKEN must be configured outside development."
+        )
     create_tables()
 
 
@@ -84,6 +144,20 @@ def liveness():
     return {"status": "alive"}
 
 
+def check_model_serving():
+    response = requests.get(
+        f"{settings.model_serving_url.rstrip('/')}/health",
+        timeout=5,
+    )
+    response.raise_for_status()
+    health = response.json()
+
+    if health.get("status") != "healthy" or health.get("model_loaded") is not True:
+        raise RuntimeError("The configured model-serving service is unhealthy.")
+
+    return True
+
+
 @app.get("/health/ready")
 def readiness():
     checks = {}
@@ -92,6 +166,7 @@ def readiness():
         "postgres": check_database,
         "storage": check_storage,
         "mlflow": check_mlflow,
+        "model_serving": check_model_serving,
     }
 
     for name, check in dependencies.items():
@@ -99,9 +174,14 @@ def readiness():
             check()
             checks[name] = {"status": "connected"}
         except Exception as exc:
+            logger.error(
+                "Readiness check failed for %s (%s)",
+                name,
+                type(exc).__name__,
+            )
             checks[name] = {
                 "status": "error",
-                "message": str(exc),
+                "message": "Dependency is unavailable.",
             }
 
     all_healthy = all(
@@ -142,13 +222,75 @@ def database_status():
         check_database()
         tables = get_database_tables()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+        logger.error(
+            "Database status check failed (%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Database status is unavailable.",
+        )
 
     return {
         "database": "postgresql",
         "status": "connected",
         "tables": tables,
     }
+
+
+@app.get("/api/v1/datasets")
+def list_datasets(db: Session = Depends(get_db)):
+    datasets = (
+        db.query(Dataset)
+        .order_by(Dataset.created_at.desc())
+        .all()
+    )
+
+    return {
+        "total": len(datasets),
+        "datasets": [
+            {
+                "id": dataset.id,
+                "name": dataset.name,
+                "file_name": dataset.file_name,
+                "file_type": dataset.file_type,
+                "row_count": dataset.row_count,
+                "column_count": dataset.column_count,
+                "size_bytes": dataset.size_bytes,
+                "created_at": dataset.created_at,
+            }
+            for dataset in datasets
+        ],
+    }
+
+
+@app.get("/api/v1/model-registry")
+def list_model_registry(db: Session = Depends(get_db)):
+    records = (
+        db.query(ModelRegistry)
+        .order_by(ModelRegistry.created_at.desc())
+        .all()
+    )
+
+    return {
+        "total": len(records),
+        "models": [
+            {
+                "registry_id": record.id,
+                "model_name": record.model_name,
+                "version": record.version,
+                "algorithm": record.algorithm,
+                "problem_type": record.problem_type,
+                "stage": record.stage,
+                "is_champion": record.is_champion,
+                "mlflow_run_id": record.mlflow_run_id,
+                "metrics": record.metrics,
+                "created_at": record.created_at,
+            }
+            for record in records
+        ],
+    }
+
 
 @app.post("/api/v1/analysis/{dataset_id}")
 def run_dataset_analysis(
@@ -971,10 +1113,11 @@ def list_deployments(
         ]
     }
 
+
 @app.post("/api/v1/deployments/{deployment_id}/predict")
 def predict_using_deployment(
     deployment_id: str,
-    request: dict,
+    request: PredictionRequest,
     db: Session = Depends(get_db)
 ):
     deployment = (
@@ -995,29 +1138,21 @@ def predict_using_deployment(
             detail=f"Deployment is not healthy. Current status: {deployment.status}"
         )
 
-    health_base_url = "http://model-serving:8001"
+    health_base_url = settings.model_serving_url.rstrip("/")
 
     start_time = time.perf_counter()
 
     try:
         response = requests.post(
             f"{health_base_url}/predict",
-            json=request,
+            json=request.model_dump(),
             timeout=30
         )
 
         response.raise_for_status()
-
         prediction_result = response.json()
 
     except (requests.RequestException, ValueError) as exc:
-        log_prediction_trace(
-            deployment_id=deployment.id,
-            model_uri=deployment.configuration.get("model_uri", "unknown"),
-            latency_ms=latency_ms,
-            success=False,
-            error_message=str(exc)
-        )
 
         latency_ms = (
             time.perf_counter() - start_time
@@ -1028,6 +1163,16 @@ def predict_using_deployment(
             deployment=deployment,
             latency_ms=latency_ms,
             success=False
+        )
+
+        log_prediction_trace(
+            deployment_id=deployment.id,
+            model_uri=deployment.configuration.get(
+                "model_uri", "unknown"
+            ),
+            latency_ms=latency_ms,
+            success=False,
+            error_message=str(exc)
         )
 
         raise HTTPException(
@@ -1045,13 +1190,93 @@ def predict_using_deployment(
         latency_ms=latency_ms,
         success=True
     )
+
     log_prediction_trace(
         deployment_id=deployment.id,
-        model_uri=deployment.configuration.get("model_uri", "unknown"),
+        model_uri=deployment.configuration.get(
+            "model_uri", "unknown"
+        ),
         latency_ms=latency_ms,
         success=True,
-        prediction_count=prediction_result.get("prediction_count", 0)
+        prediction_count=prediction_result.get(
+            "prediction_count", 0
+        )
     )
+
+    # Production drift monitoring
+        # Production drift monitoring
+    drift_monitoring = {
+        "status": "unavailable",
+        "message": "Drift monitoring has not completed."
+    }
+
+    try:
+        registry = (
+            db.query(ModelRegistry)
+            .filter(
+                ModelRegistry.id == deployment.registry_id
+            )
+            .first()
+        )
+
+        if not registry:
+            raise ValueError(
+                "Model registry record not found."
+            )
+
+        if not registry.mlflow_run_id:
+            raise ValueError(
+                "MLflow run ID is missing from model registry."
+            )
+
+        if len(request.records) < MIN_DRIFT_SAMPLE_SIZE:
+
+            drift_monitoring = {
+                "status": "insufficient_data",
+                "message": (
+                    f"At least {MIN_DRIFT_SAMPLE_SIZE} records "
+                    "are required for drift detection."
+                ),
+                "minimum_required": MIN_DRIFT_SAMPLE_SIZE,
+                "production_rows": len(request.records),
+                "drift_status": "insufficient_data"
+            }
+
+        else:
+            production_df = pd.DataFrame(request.records)
+
+            baseline = load_drift_baseline(
+                registry.mlflow_run_id
+            )
+
+            drift_report = detect_dataset_drift(
+                baseline=baseline,
+                production_df=production_df
+            )
+
+            drift_record = save_drift_report(
+                db=db,
+                deployment_id=deployment.id,
+                model_id=registry.mlflow_model_uri,
+                report=drift_report
+            )
+
+            drift_monitoring = {
+                "status": "completed",
+                "drift_report_id": drift_record.id,
+                "drift_status": drift_report["status"],
+                "average_psi": drift_report["average_psi"],
+                "drifted_features": drift_report["drifted_features"],
+                "production_rows": drift_report["production_rows"]
+            }
+
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Production drift monitoring failed")
+        drift_monitoring = {
+            "status": "failed",
+            "message": "Drift monitoring could not be completed."
+        }
 
     return {
         "status": "success",
@@ -1061,7 +1286,8 @@ def predict_using_deployment(
         "monitoring": {
             **monitoring,
             "last_latency_ms": round(latency_ms, 2)
-        }
+        },
+        "drift_monitoring": drift_monitoring
     }
 
 @app.get("/api/v1/deployments/{deployment_id}")
@@ -1213,5 +1439,55 @@ def get_deployment_monitoring(
             ),
             "last_prediction_at": deployment.last_prediction_at
         }
+    }
+@app.get(
+    "/api/v1/deployments/{deployment_id}/drift-history"
+)
+def get_drift_history(
+    deployment_id: str,
+    limit: int = 20,
+    db: Session = Depends(get_db)
+):
+
+    deployment = (
+        db.query(Deployment)
+        .filter(Deployment.id == deployment_id)
+        .first()
+    )
+
+    if not deployment:
+        raise HTTPException(
+            status_code=404,
+            detail="Deployment not found"
+        )
+
+    if limit < 1 or limit > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Limit must be between 1 and 100."
+        )
+
+    records = get_deployment_drift_history(
+        db=db,
+        deployment_id=deployment_id,
+        limit=limit
+    )
+
+    return {
+        "deployment_id": deployment_id,
+        "total_reports": len(records),
+        "drift_reports": [
+            {
+                "id": record.id,
+                "model_id": record.model_id,
+                "status": record.status,
+                "average_psi": record.average_psi,
+                "drifted_features": record.drifted_features,
+                "feature_results": record.feature_results,
+                "production_rows": record.production_rows,
+                "created_at": record.created_at
+            }
+            for record in records
+        ]
     }
 app.include_router(dataset_router)

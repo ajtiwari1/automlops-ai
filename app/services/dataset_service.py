@@ -1,6 +1,8 @@
 import uuid
 import os
 import io
+import hashlib
+import logging
 
 import pandas as pd
 
@@ -10,10 +12,10 @@ from sqlalchemy.orm import Session
 from models import Dataset
 from services.storage import s3_client
 from config import settings
-import os
-import boto3
 from urllib.parse import urlparse
-from config import settings
+
+
+logger = logging.getLogger(__name__)
 
 
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
@@ -125,7 +127,9 @@ async def upload_dataset(
                 Key=object_key,
             )
         except Exception:
-            pass
+            logger.exception(
+                "Could not remove dataset object after upload failure"
+            )
 
         raise
     finally:
@@ -133,15 +137,6 @@ async def upload_dataset(
 
 
 
-
-
-s3_client = boto3.client(
-    "s3",
-    endpoint_url=settings.minio_endpoint,
-    aws_access_key_id=settings.minio_access_key,
-    aws_secret_access_key=settings.minio_secret_key,
-    region_name="us-east-1",
-)
 
 
 def download_dataset(storage_uri: str) -> str:
@@ -159,10 +154,13 @@ def download_dataset(storage_uri: str) -> str:
         raise ValueError("Invalid dataset storage URI")
 
     local_dir = "/tmp/automlops/datasets"
-    os.makedirs(local_dir, exist_ok=True)
-
     file_name = os.path.basename(object_key)
-    local_path = os.path.join(local_dir, file_name)
+    dataset_dir = os.path.join(
+        local_dir,
+        hashlib.sha256(storage_uri.encode("utf-8")).hexdigest(),
+    )
+    os.makedirs(dataset_dir, exist_ok=True)
+    local_path = os.path.join(dataset_dir, file_name)
 
     s3_client.download_file(
         bucket_name,

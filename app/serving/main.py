@@ -1,11 +1,15 @@
 
 import os
+import logging
 import mlflow
 import pandas as pd
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from typing import Any
+
+
+logger = logging.getLogger(__name__)
 
 
 app = FastAPI(
@@ -33,7 +37,8 @@ def load_registered_model():
     global model, model_load_error
 
     if not MODEL_URI:
-        model_load_error = "MODEL_URI environment variable is missing."
+        model_load_error = "Serving model is not configured."
+        logger.error("MODEL_URI environment variable is missing")
         return
 
     try:
@@ -48,27 +53,24 @@ def load_registered_model():
 
         model_load_error = None
 
-        print(f"Model loaded successfully: {MODEL_URI}")
+        logger.info("Serving model loaded")
 
     except Exception as exc:
-        model_load_error = str(exc)
-        print(f"Model loading failed: {model_load_error}")
+        model_load_error = "Serving model could not be loaded."
+        logger.exception("Serving model loading failed")
 
 
 @app.get("/health")
 def health():
     if model is None:
-        return {
-            "status": "unhealthy",
-            "model_loaded": False,
-            "model_uri": MODEL_URI,
-            "error": model_load_error
-        }
+        raise HTTPException(
+            status_code=503,
+            detail="Serving model is not available.",
+        )
 
     return {
         "status": "healthy",
         "model_loaded": True,
-        "model_uri": MODEL_URI
     }
 
 
@@ -78,7 +80,7 @@ def predict(request: PredictionRequest):
     if model is None:
         raise HTTPException(
             status_code=503,
-            detail=f"Model is not available: {model_load_error}"
+            detail="Model is not available."
         )
 
     try:
@@ -88,13 +90,13 @@ def predict(request: PredictionRequest):
 
         return {
             "status": "success",
-            "model_uri": MODEL_URI,
             "prediction_count": len(predictions),
             "predictions": predictions.tolist()
         }
 
     except Exception as exc:
+        logger.exception("Prediction request failed")
         raise HTTPException(
             status_code=400,
-            detail=f"Prediction failed: {str(exc)}"
+            detail="Prediction failed. Check input features and values."
         )

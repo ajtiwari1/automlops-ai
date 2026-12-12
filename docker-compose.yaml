@@ -11,7 +11,7 @@ services:
 
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-automlops}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-automlops_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-automlops}
 
     ports:
@@ -40,7 +40,7 @@ services:
 
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
 
     command: server /data --console-address ":9001"
 
@@ -73,7 +73,7 @@ services:
 
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
 
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -97,11 +97,11 @@ services:
 
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-automlops}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-automlops_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000
 
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
-      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
       AWS_DEFAULT_REGION: us-east-1
 
     ports:
@@ -128,19 +128,21 @@ services:
 
     environment:
       PROJECT_NAME: AutoMLOps-AI
-      ENVIRONMENT: development
+      ENVIRONMENT: ${ENVIRONMENT:-development}
 
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-automlops}:${POSTGRES_PASSWORD:-automlops_dev}@postgres:5432/${POSTGRES_DB:-automlops}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-automlops}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-automlops}
 
       MLFLOW_TRACKING_URI: http://mlflow:5001
       MLFLOW_EXPERIMENT_NAME: automlops-experiments
+      MODEL_SERVING_URL: http://model-serving:8001
 
       MINIO_ENDPOINT: http://minio:9000
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
 
       DATASET_BUCKET: automlops-datasets
 
+      API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
       OPENAI_MODEL: ${OPENAI_MODEL:-}
@@ -149,7 +151,7 @@ services:
       - "8000:8000"
 
     volumes:
-      - ./app:/app/app
+      - ./app:/app
       - ./storage:/app/storage
 
     depends_on:
@@ -161,6 +163,25 @@ services:
 
       mlflow:
         condition: service_started
+
+      model-serving:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+
+    container_name: automlops-frontend
+    restart: unless-stopped
+
+    ports:
+      - "3000:3000"
+
+    depends_on:
+      api:
+        condition: service_started
+
   model-serving:
     build:
       context: ./app
@@ -181,8 +202,8 @@ services:
       - --port
       - "8001"
 
-    ports:
-      - "8001:8001"
+    volumes:
+      - ./app:/app
 
     depends_on:
       mlflow:

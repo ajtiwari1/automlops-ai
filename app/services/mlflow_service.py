@@ -40,8 +40,11 @@ def log_training_results(
     training_plan: dict,
     report: dict,
     trained_models: dict,
-    drift_baseline: dict={},
+    drift_baseline: dict | None = None,
 ):
+    if drift_baseline is None:
+        drift_baseline = {}
+
     experiment_id = get_or_create_experiment()
 
     logged_runs = []
