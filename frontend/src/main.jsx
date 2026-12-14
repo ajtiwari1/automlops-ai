@@ -5,7 +5,7 @@ import './styles.css'
 const API_BASE = ''
 
 async function api(path, options = {}) {
-  const token = localStorage.getItem('automlops_token')
+  const token = sessionStorage.getItem('automlops_token')
   const headers = new Headers(options.headers || {})
   if (token) headers.set('Authorization', `Bearer ${token}`)
   if (!(options.body instanceof FormData) && options.body) {
@@ -15,7 +15,15 @@ async function api(path, options = {}) {
   const text = await response.text()
   let data = null
   try { data = text ? JSON.parse(text) : null } catch { data = text }
-  if (!response.ok) throw new Error(data?.detail || data?.message || `Request failed (${response.status})`)
+  if (!response.ok) {
+    const detail = data?.detail ?? data?.message
+    const message = typeof detail === 'string'
+      ? detail
+      : detail != null
+        ? JSON.stringify(detail)
+        : `Request failed (${response.status})`
+    throw new Error(message)
+  }
   return data
 }
 
@@ -45,7 +53,7 @@ function Status({ value }) {
 
 function App() {
   const [page, setPage] = useState('Overview')
-  const [token, setToken] = useState(localStorage.getItem('automlops_token') || '')
+  const [token, setToken] = useState(sessionStorage.getItem('automlops_token') || '')
   const [toast, setToast] = useState(null)
 
   function notify(message, type = 'success') {
@@ -55,8 +63,8 @@ function App() {
 
   function saveToken(value) {
     setToken(value)
-    if (value) localStorage.setItem('automlops_token', value)
-    else localStorage.removeItem('automlops_token')
+    if (value) sessionStorage.setItem('automlops_token', value)
+    else sessionStorage.removeItem('automlops_token')
   }
 
   const nav = [
@@ -131,7 +139,9 @@ function Datasets({ notify }) {
   const [selected, setSelected] = useState(null)
   const [analysis, setAnalysis] = useState(null)
   const [target, setTarget] = useState('')
-  const [problem, setProblem] = useState('classification')
+  const selectedTarget = analysis?.target_details?.find(
+    item => item.column_name === target
+  )
 
   async function load() { try { setDatasets((await api('/api/v1/datasets')).datasets || []) } catch (e) { notify(e.message, 'error') } }
   useEffect(() => { void load() }, [])
@@ -148,14 +158,16 @@ function Datasets({ notify }) {
 
   async function analyze(dataset) {
     setSelected(dataset)
+    setAnalysis(null)
+    setTarget('')
     try { const result = await api(`/api/v1/analysis/${dataset.id}`, { method: 'POST' }); setAnalysis(result.report); notify('Dataset analysis completed') }
     catch (e) { notify(e.message, 'error') }
   }
 
   async function selectTarget() {
-    if (!selected || !target) return
+    if (!selected || !selectedTarget) return
     try {
-      await api(`/api/v1/datasets/${selected.id}/target-selection`, { method: 'POST', body: JSON.stringify({ target_column: target, problem_type: problem }) })
+      await api(`/api/v1/datasets/${selected.id}/target-selection`, { method: 'POST', body: JSON.stringify({ target_column: target, problem_type: selectedTarget.problem_type }) })
       notify('Target selected successfully')
     } catch (e) { notify(e.message, 'error') }
   }
@@ -166,10 +178,10 @@ function Datasets({ notify }) {
     </Panel>
     <div className="split">
       <Panel title="Datasets" subtitle={`${datasets.length} registered`}> 
-        {datasets.length ? <div className="table"><div className="tr th"><span>Name</span><span>Shape</span><span>Size</span><span>Added</span></div>{datasets.map(d => <button className={`tr ${selected?.id === d.id ? 'selected' : ''}`} key={d.id} onClick={() => setSelected(d)}><strong>{d.name}</strong><span>{d.row_count} × {d.column_count}</span><span>{bytes(d.size_bytes)}</span><span>{formatDate(d.created_at)}</span></button>)}</div> : <Empty text="Upload your first dataset" />}
+        {datasets.length ? <div className="table"><div className="tr th"><span>Name</span><span>Shape</span><span>Size</span><span>Added</span></div>{datasets.map(d => <button className={`tr ${selected?.id === d.id ? 'selected' : ''}`} key={d.id} onClick={() => { setSelected(d); setAnalysis(null); setTarget('') }}><strong>{d.name}</strong><span>{d.row_count} × {d.column_count}</span><span>{bytes(d.size_bytes)}</span><span>{formatDate(d.created_at)}</span></button>)}</div> : <Empty text="Upload your first dataset" />}
       </Panel>
       <Panel title="Dataset workflow" subtitle="Profile and select a target">
-        {selected ? <div className="workflow"><div className="workflow-name"><div className="filebadge">{selected.file_type?.toUpperCase()}</div><strong>{selected.name}</strong></div><button onClick={() => analyze(selected)}>Run analysis</button>{analysis?.target_details && <><label>Target column<select value={target} onChange={e => setTarget(e.target.value)}><option value="">Select a target</option>{analysis.target_details.map(t => <option key={t.column_name} value={t.column_name}>{t.column_name}</option>)}</select></label><label>Problem type<select value={problem} onChange={e => setProblem(e.target.value)}><option value="classification">Classification</option><option value="regression">Regression</option></select></label><button className="primary" onClick={selectTarget}>Select target</button>{analysis.data_quality && <div className="quality"><div><span>Rows</span><strong>{analysis.data_quality.row_count}</strong></div><div><span>Duplicates</span><strong>{analysis.data_quality.duplicate_rows}</strong></div><div><span>Missing</span><strong>{analysis.data_quality.total_missing_values}</strong></div></div>}</>} </div> : <Empty text="Select a dataset" />}
+        {selected ? <div className="workflow"><div className="workflow-name"><div className="filebadge">{selected.file_type?.toUpperCase()}</div><strong>{selected.name}</strong></div><button onClick={() => analyze(selected)}>Run analysis</button>{analysis?.target_details && <><label>Target column<select value={target} onChange={e => setTarget(e.target.value)}><option value="">Select a target</option>{analysis.target_details.map(t => <option key={t.column_name} value={t.column_name}>{t.column_name}</option>)}</select></label>{selectedTarget && <label>Problem type<input value={selectedTarget.problem_type.replaceAll('_', ' ')} readOnly /></label>}<button className="primary" disabled={!selectedTarget} onClick={selectTarget}>Select target</button>{analysis.data_quality && <div className="quality"><div><span>Rows</span><strong>{analysis.data_quality.row_count}</strong></div><div><span>Duplicates</span><strong>{analysis.data_quality.duplicate_rows}</strong></div><div><span>Missing</span><strong>{analysis.data_quality.total_missing_values}</strong></div></div>}</>} </div> : <Empty text="Select a dataset" />}
       </Panel>
     </div>
   </>
@@ -182,11 +194,14 @@ function Training({ notify }) {
   const [runs, setRuns] = useState([])
   const [candidates, setCandidates] = useState([])
   const [running, setRunning] = useState(false)
+  const [release, setRelease] = useState(null)
+  const [requestedBy, setRequestedBy] = useState('')
+  const [reviewedBy, setReviewedBy] = useState('')
 
   useEffect(() => { api('/api/v1/datasets').then(d => setDatasets(d.datasets || [])).catch(e => notify(e.message, 'error')) }, [])
 
   async function loadRuns(id) {
-    setDatasetId(id); setRuns([]); setCandidates([]); setPlan(null)
+    setDatasetId(id); setRuns([]); setCandidates([]); setPlan(null); setRelease(null)
     if (!id) return
     try {
       const result = await api(`/api/v1/datasets/${id}/training-runs`); setRuns(result.training_runs || [])
@@ -206,18 +221,90 @@ function Training({ notify }) {
   }
 
   async function openCandidates(run) {
-    try { setCandidates((await api(`/api/v1/training-runs/${run.training_run_id}/candidates`)).candidates || []) } catch (e) { notify(e.message, 'error') }
+    try {
+      const results = (await api(`/api/v1/training-runs/${run.training_run_id}/candidates`)).candidates || []
+      setCandidates(results)
+      const pendingCandidate = results.find(candidate => {
+        const saved = sessionStorage.getItem(`automlops_release_${candidate.candidate_id}`)
+        return saved && candidate.approval_status === 'approved'
+      })
+      if (pendingCandidate) {
+        const saved = JSON.parse(sessionStorage.getItem(`automlops_release_${pendingCandidate.candidate_id}`))
+        setRelease({ candidateId: pendingCandidate.candidate_id, approvalId: saved.approvalId })
+      } else {
+        setRelease(null)
+      }
+    } catch (e) { notify(e.message, 'error') }
   }
 
   async function approve(candidate, decision) {
     try { await api(`/api/v1/model-candidates/${candidate.candidate_id}/approval`, { method: 'POST', body: JSON.stringify({ decision, reviewed_by: 'console-user', comments: `Decision from AutoMLOps console` }) }); notify(`Candidate ${decision}`); setCandidates(candidates.map(c => c.candidate_id === candidate.candidate_id ? { ...c, approval_status: decision } : c)) } catch (e) { notify(e.message, 'error') }
   }
 
+  async function requestRelease(candidate) {
+    if (!requestedBy.trim()) {
+      notify('Enter who is requesting the production release.', 'error')
+      return
+    }
+
+    try {
+      const result = await api('/api/v1/model-releases/request', {
+        method: 'POST',
+        body: JSON.stringify({
+          candidate_id: candidate.candidate_id,
+          requested_by: requestedBy.trim(),
+          comments: 'Production release requested from the AutoMLOps console',
+        }),
+      })
+      setRelease({
+        candidateId: candidate.candidate_id,
+        approvalId: result.approval_id,
+      })
+      sessionStorage.setItem(
+        `automlops_release_${candidate.candidate_id}`,
+        JSON.stringify({ approvalId: result.approval_id }),
+      )
+      notify('Production release requested. A release decision is required.')
+    } catch (e) {
+      notify(e.message, 'error')
+    }
+  }
+
+  async function decideRelease(decision) {
+    if (!release || !reviewedBy.trim()) {
+      notify('Enter who is reviewing the production release.', 'error')
+      return
+    }
+
+    try {
+      const result = await api(
+        `/api/v1/model-releases/${release.approvalId}/decision`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            decision,
+            reviewed_by: reviewedBy.trim(),
+            comments: `Production release ${decision} from the AutoMLOps console`,
+          }),
+        },
+      )
+      setRelease({ ...release, decision })
+      sessionStorage.removeItem(`automlops_release_${release.candidateId}`)
+      notify(
+        decision === 'approved' && result.registered_model
+          ? 'Production release approved and model registered. Refresh Registry to view it.'
+          : `Production release ${decision}.`,
+      )
+    } catch (e) {
+      notify(e.message, 'error')
+    }
+  }
+
   return <>
     <Panel title="Training control" subtitle="Generate a plan and compare candidate models" action={<div className="inline-actions"><select value={datasetId} onChange={e => loadRuns(e.target.value)}><option value="">Select dataset</option>{datasets.map(d => <option value={d.id} key={d.id}>{d.name}</option>)}</select><button disabled={!datasetId} onClick={generatePlan}>Plan</button><button className="primary" disabled={!datasetId || running} onClick={train}>{running ? 'Training…' : 'Start training'}</button></div>}>
       {plan ? <div className="plan"><div><span>Target</span><strong>{plan.target_column}</strong></div><div><span>Features</span><strong>{plan.feature_columns?.length || 0}</strong></div><div><span>Algorithms</span><strong>{plan.algorithms?.length || 0}</strong></div><div><span>CV folds</span><strong>{plan.cv_folds}</strong></div></div> : <Empty text="Select a dataset and generate a training plan" />}
     </Panel>
-    <div className="split"><Panel title="Training runs" subtitle="Execution history">{runs.length ? <div className="table"><div className="tr th"><span>Algorithm</span><span>Status</span><span>Rows</span><span>Opened</span></div>{runs.map(r => <button className="tr" key={r.training_run_id} onClick={() => openCandidates(r)}><strong>{r.best_algorithm || 'Pending'}</strong><Status value={r.status} /><span>{r.training_rows}</span><span>{formatDate(r.created_at)}</span></button>)}</div> : <Empty text="No training runs" />}</Panel><Panel title="Candidates" subtitle="Review and approve models">{candidates.length ? <div className="candidate-list">{candidates.map(c => <div className="candidate" key={c.candidate_id}><div><strong>{c.algorithm}</strong><span>Rank #{c.rank} · {c.cv_metric}: {Number(c.cv_score_mean).toFixed(4)}</span></div><Status value={c.approval_status} /><div className="candidate-actions"><button disabled={c.approval_status !== 'pending'} onClick={() => approve(c, 'approved')}>Approve</button><button disabled={c.approval_status !== 'pending'} onClick={() => approve(c, 'rejected')}>Reject</button></div></div>)}</div> : <Empty text="Select a training run" />}</Panel></div>
+    <div className="split"><Panel title="Training runs" subtitle="Execution history">{runs.length ? <div className="table"><div className="tr th"><span>Algorithm</span><span>Status</span><span>Rows</span><span>Opened</span></div>{runs.map(r => <button className="tr" key={r.training_run_id} onClick={() => { openCandidates(r); setRelease(null) }}><strong>{r.best_algorithm || 'Pending'}</strong><Status value={r.status} /><span>{r.training_rows}</span><span>{formatDate(r.created_at)}</span></button>)}</div> : <Empty text="No training runs" />}</Panel><Panel title="Candidates" subtitle="Review candidates and request production releases">{candidates.some(c => c.approval_status === 'approved') && <div className="release-fields"><label>Requested by<input value={requestedBy} onChange={e => setRequestedBy(e.target.value)} placeholder="Your name" /></label><label>Release reviewer<input value={reviewedBy} onChange={e => setReviewedBy(e.target.value)} placeholder="Reviewer name" /></label><p>Candidate approval and production release approval are separate steps.</p></div>}{candidates.length ? <div className="candidate-list">{candidates.map(c => <div className="candidate" key={c.candidate_id}><div><strong>{c.algorithm}</strong><span>Rank #{c.rank} · {c.cv_metric}: {Number(c.cv_score_mean).toFixed(4)}</span></div><Status value={c.approval_status} /><div className="candidate-actions"><button disabled={c.approval_status !== 'pending'} onClick={() => approve(c, 'approved')}>Approve</button><button disabled={c.approval_status !== 'pending'} onClick={() => approve(c, 'rejected')}>Reject</button>{c.approval_status === 'approved' && (!release || release.candidateId !== c.candidate_id) && <button className="primary" onClick={() => requestRelease(c)}>Request release</button>}{release?.candidateId === c.candidate_id && (release.decision ? <Status value={`release ${release.decision}`} /> : <><button className="primary" onClick={() => decideRelease('approved')}>Approve release</button><button onClick={() => decideRelease('rejected')}>Reject release</button></>)}</div></div>)}</div> : <Empty text="Select a training run" />}</Panel></div>
   </>
 }
 
@@ -231,12 +318,25 @@ function Registry({ notify }) {
 function Deployments({ notify }) {
   const [deployments, setDeployments] = useState([])
   const [registry, setRegistry] = useState([])
-  const [form, setForm] = useState({ registry_id: '', deployment_name: '', environment: 'development', host_port: 8001 })
+  const [form, setForm] = useState({ registry_id: '', deployment_name: '', environment: 'development', host_port: 8002 })
   async function load() { try { const [d, r] = await Promise.all([api('/api/v1/deployments'), api('/api/v1/model-registry')]); setDeployments(d.deployments || []); setRegistry(r.models || []) } catch (e) { notify(e.message, 'error') } }
   useEffect(() => { void load() }, [])
   async function create() { try { await api('/api/v1/deployments', { method: 'POST', body: JSON.stringify(form) }); notify('Deployment record created'); await load() } catch (e) { notify(e.message, 'error') } }
   async function health(id) { try { await api(`/api/v1/deployments/${id}/health`, { method: 'POST' }); notify('Health check completed'); await load() } catch (e) { notify(e.message, 'error') } }
-  return <><Panel title="Create deployment" subtitle="Create a record for an approved registered model"><div className="deployment-form"><select value={form.registry_id} onChange={e => setForm({ ...form, registry_id: e.target.value })}><option value="">Select registered model</option>{registry.map(m => <option value={m.registry_id} key={m.registry_id}>{m.model_name} · v{m.version}</option>)}</select><input value={form.deployment_name} onChange={e => setForm({ ...form, deployment_name: e.target.value })} placeholder="Deployment name" /><select value={form.environment} onChange={e => setForm({ ...form, environment: e.target.value })}><option>development</option><option>production</option></select><input type="number" value={form.host_port} onChange={e => setForm({ ...form, host_port: Number(e.target.value) })} /><button className="primary" onClick={create}>Create deployment</button></div></Panel><Panel title="Deployments" subtitle="Application deployment records"><div className="deployment-list">{deployments.map(d => <div className="deployment" key={d.deployment_id}><div className="deployment-main"><div className="rocket">↗</div><div><strong>{d.deployment_name}</strong><span>{d.environment} · port {d.host_port}</span></div></div><Status value={d.status} /><button onClick={() => health(d.deployment_id)}>Check health</button></div>)}</div>{!deployments.length && <Empty text="No deployments" />}</Panel></>
+  async function operate(id, action) {
+    try {
+      await api(`/api/v1/deployments/${id}/${action}`, { method: 'POST' })
+      notify(`Deployment ${action} completed`)
+      await load()
+    } catch (e) { notify(e.message, 'error') }
+  }
+  async function refreshStatus(id) {
+    try {
+      await api(`/api/v1/deployments/${id}/status`)
+      await load()
+    } catch (e) { notify(e.message, 'error'); await load() }
+  }
+  return <><Panel title="Create deployment" subtitle="Each deployment gets an isolated serving container"><div className="deployment-form"><select value={form.registry_id} onChange={e => setForm({ ...form, registry_id: e.target.value })}><option value="">Select registered model</option>{registry.map(m => <option value={m.registry_id} key={m.registry_id}>{m.model_name} · v{m.version}</option>)}</select><input value={form.deployment_name} onChange={e => setForm({ ...form, deployment_name: e.target.value })} placeholder="Deployment name" /><select value={form.environment} onChange={e => setForm({ ...form, environment: e.target.value })}><option>development</option><option>production</option></select><input type="number" min="1024" max="65535" value={form.host_port} onChange={e => setForm({ ...form, host_port: Number(e.target.value) })} /><button className="primary" onClick={create}>Create deployment</button></div><p className="field-hint">Port 8001 remains reserved for the existing deployment. New deployments default to 8002; each port must be unique and available.</p></Panel><Panel title="Deployments" subtitle="Independent model-serving containers" action={<button onClick={load}>Refresh</button>}><div className="deployment-list">{deployments.map(d => <div className="deployment" key={d.deployment_id}><div className="deployment-main"><div className="rocket">↗</div><div><strong>{d.deployment_name}</strong><span>{d.environment} · port {d.host_port}</span></div></div><Status value={d.status} /><div className="deployment-controls"><button onClick={() => refreshStatus(d.deployment_id)}>Status</button><button onClick={() => health(d.deployment_id)}>Health</button>{d.status === 'stopped' || d.status === 'failed' ? <button onClick={() => operate(d.deployment_id, 'start')}>Start</button> : <button onClick={() => operate(d.deployment_id, 'stop')}>Stop</button>}<button onClick={() => operate(d.deployment_id, 'restart')}>Restart</button></div></div>)}</div>{!deployments.length && <Empty text="No deployments" />}</Panel></>
 }
 
 function Monitoring({ notify }) {
@@ -340,7 +440,7 @@ function PredictionConsole({ notify }) {
 
 function Settings({ token, saveToken, notify }) {
   const [value, setValue] = useState(token)
-  return <Panel title="API connection" subtitle="Configure bearer authentication for production"><div className="settings-form"><label>API base URL<input value={window.location.origin} readOnly /></label><label>API bearer token<input type="password" value={value} onChange={e => setValue(e.target.value)} placeholder="Leave empty in development" /></label><button className="primary" onClick={() => { saveToken(value.trim()); notify('API settings saved') }}>Save settings</button></div></Panel>
+  return <Panel title="API connection" subtitle="Configure admin bearer authentication"><div className="settings-form"><label>API base URL<input value={window.location.origin} readOnly /></label><label>Admin API bearer token<input type="password" value={value} onChange={e => setValue(e.target.value)} placeholder="Paste API_ACCESS_TOKEN" autoComplete="off" /></label><button className="primary" onClick={() => { saveToken(value.trim()); notify('API settings saved') }}>Save settings</button></div></Panel>
 }
 
 function Empty({ text }) { return <div className="empty"><span>◫</span><p>{text}</p></div> }

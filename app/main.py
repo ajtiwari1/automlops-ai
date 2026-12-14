@@ -3,6 +3,7 @@ import logging
 from secrets import compare_digest
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.openapi.utils import get_openapi
 from api.dataset_routes import router as dataset_router
 import requests
 from config import settings
@@ -20,7 +21,6 @@ from services.mlflow_service import (
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
 
 from database import get_db
 from orchestrator.workflow import data_analyst_workflow
@@ -54,7 +54,15 @@ from ml_engine.training import train_models
 from services.mlflow_service import log_training_results
 from ml_engine.evaluation import evaluate_challengers
 from datetime import datetime, timezone
-from services.deployment_service import create_deployment,check_deployment_health
+from services.deployment_service import (
+    check_deployment_health,
+    create_deployment,
+    get_deployment_runtime_status,
+)
+from services.deployment_runtime import (
+    deployment_endpoint,
+    operate_deployment_runtime,
+)
 from schema.deployment_schema import DeploymentRequest
 from models import Deployment
 import time
@@ -69,6 +77,7 @@ from services.drift_monitoring_service import (
 from services.drift_baseline_service import load_drift_baseline
 from ml_engine.drift_detector import detect_dataset_drift
 import pandas as pd
+from sqlalchemy.engine import make_url
 
 logger = logging.getLogger(__name__)
 
@@ -78,41 +87,87 @@ app = FastAPI(
     version="0.1.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+def authenticated_openapi():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+    security_schemes = schema.setdefault("components", {}).setdefault(
+        "securitySchemes",
+        {},
+    )
+    security_schemes["BearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+    }
+    for path, operations in schema.get("paths", {}).items():
+        if path == "/health/live":
+            continue
+        for operation in operations.values():
+            if isinstance(operation, dict) and "responses" in operation:
+                operation["security"] = [{"BearerAuth": []}]
+
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = authenticated_openapi
 
 
 @app.middleware("http")
 async def protect_api_routes(request: Request, call_next):
+    authenticated_paths = {
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/openapi.json",
+        "/redoc",
+        "/health/ready",
+    }
     if (
         request.url.path.startswith("/api/")
-        and settings.environment.lower() != "development"
+        or request.url.path in authenticated_paths
     ):
         authorization = request.headers.get("authorization", "")
         scheme, separator, supplied_token = authorization.partition(" ")
-        expected_token = settings.api_access_token or ""
-        if (
-            scheme.lower() != "bearer"
-            or not separator
-            or not compare_digest(
+        is_admin = (
+            scheme.lower() == "bearer"
+            and bool(separator)
+            and compare_digest(
                 supplied_token.encode("utf-8"),
-                expected_token.encode("utf-8"),
+                settings.api_access_token.encode("utf-8"),
             )
-        ):
+        )
+        is_readonly = (
+            scheme.lower() == "bearer"
+            and bool(separator)
+            and compare_digest(
+                supplied_token.encode("utf-8"),
+                settings.api_readonly_token.encode("utf-8"),
+            )
+        )
+        if not is_admin and not is_readonly:
             return JSONResponse(
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
                 content={"detail": "Not authenticated"},
+            )
+        get_status_updates_deployment = (
+            request.url.path.startswith("/api/v1/deployments/")
+            and request.url.path.endswith("/status")
+        )
+        if is_readonly and (
+            request.method not in {"GET", "HEAD"}
+            or get_status_updates_deployment
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Read-only API token cannot modify data."},
             )
 
     return await call_next(request)
@@ -120,14 +175,61 @@ async def protect_api_routes(request: Request, call_next):
 
 @app.on_event("startup")
 def startup_event():
+    validate_startup_secrets()
+    create_tables()
+
+
+def _validate_secret(name: str, value: str | None, minimum_length: int) -> None:
     if (
-        settings.environment.lower() != "development"
-        and not settings.api_access_token
+        not value
+        or len(value) < minimum_length
+        or len(set(value)) < 12
+        or value != value.strip()
+        or value.lower().startswith("replace-with-")
+        or value.lower() in {"changeme", "change-me", "password", "minioadmin"}
     ):
         raise RuntimeError(
-            "API_ACCESS_TOKEN must be configured outside development."
+            f"{name} must be a unique secret of at least "
+            f"{minimum_length} characters."
         )
-    create_tables()
+
+
+def validate_startup_secrets() -> None:
+    _validate_secret("API_ACCESS_TOKEN", settings.api_access_token, 32)
+    _validate_secret("API_READONLY_TOKEN", settings.api_readonly_token, 32)
+    _validate_secret(
+        "DEPLOYMENT_CONTROLLER_TOKEN",
+        settings.deployment_controller_token,
+        32,
+    )
+    if compare_digest(
+        settings.api_access_token.encode("utf-8"),
+        settings.deployment_controller_token.encode("utf-8"),
+    ):
+        raise RuntimeError(
+            "API_ACCESS_TOKEN and DEPLOYMENT_CONTROLLER_TOKEN must differ."
+        )
+    _validate_secret("MINIO_SECRET_KEY", settings.minio_secret_key, 24)
+    try:
+        postgres_password = make_url(settings.database_url).password
+    except Exception as exc:
+        raise RuntimeError("DATABASE_URL is invalid.") from exc
+    _validate_secret("POSTGRES_PASSWORD", postgres_password, 16)
+    if settings.minio_access_key.lower() == "minioadmin":
+        raise RuntimeError("MINIO_ROOT_USER must not use the default username.")
+    configured_secrets = [
+        settings.api_access_token,
+        settings.deployment_controller_token,
+        settings.minio_secret_key,
+        postgres_password,
+    ]
+    configured_secrets.append(settings.api_readonly_token)
+    for index, secret in enumerate(configured_secrets):
+        if any(
+            compare_digest(secret.encode("utf-8"), other.encode("utf-8"))
+            for other in configured_secrets[index + 1:]
+        ):
+            raise RuntimeError("Configured credentials must be unique.")
 
 
 @app.get("/")
@@ -158,6 +260,17 @@ def check_model_serving():
     return True
 
 
+def check_deployment_controller():
+    response = requests.get(
+        f"{settings.deployment_controller_url.rstrip('/')}/health",
+        timeout=5,
+    )
+    response.raise_for_status()
+    if response.json().get("status") != "healthy":
+        raise RuntimeError("The deployment controller is unhealthy.")
+    return True
+
+
 @app.get("/health/ready")
 def readiness():
     checks = {}
@@ -167,6 +280,7 @@ def readiness():
         "storage": check_storage,
         "mlflow": check_mlflow,
         "model_serving": check_model_serving,
+        "deployment_controller": check_deployment_controller,
     }
 
     for name, check in dependencies.items():
@@ -213,7 +327,14 @@ def setup_experiment():
             "experiment_id": experiment_id,
         }
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error(
+            "Could not initialize the MLflow experiment (%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Could not initialize the MLflow experiment.",
+        ) from exc
 
 
 @app.get("/api/v1/system/database")
@@ -344,10 +465,11 @@ def run_dataset_analysis(
         raise
 
     except Exception as e:
+        logger.error("Dataset analysis failed (%s)", type(e).__name__)
         raise HTTPException(
             status_code=500,
-            detail=f"Dataset analysis failed: {str(e)}"
-        )
+            detail="Dataset analysis failed.",
+        ) from e
 
 @app.get("/api/v1/analysis/{dataset_id}")
 def fetch_dataset_analysis(
@@ -696,10 +818,11 @@ def train_dataset_models(
 
     except Exception as exc:
         db.rollback()
+        logger.error("Model training failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=500,
-            detail=f"Model training failed: {str(exc)}"
-        )
+            detail="Model training failed.",
+        ) from exc
 
 
 @app.get("/api/v1/datasets/{dataset_id}/training-runs")
@@ -1017,10 +1140,14 @@ def decide_model_release(
 
     except Exception as exc:
         db.rollback()
+        logger.error(
+            "Production release processing failed (%s)",
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=500,
-            detail=f"Production release processing failed: {str(exc)}"
-        )
+            detail="Production release processing failed.",
+        ) from exc
 
 
 @app.post("/api/v1/deployments")
@@ -1058,12 +1185,17 @@ def create_model_deployment(
             detail=str(exc)
         )
 
+    except HTTPException:
+        db.rollback()
+        raise
+
     except Exception as exc:
         db.rollback()
+        logger.error("Deployment creation failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=500,
-            detail=f"Deployment creation failed: {str(exc)}"
-        )
+            detail="Deployment creation failed.",
+        ) from exc
 
 
 @app.post("/api/v1/deployments/{deployment_id}/health")
@@ -1138,7 +1270,13 @@ def predict_using_deployment(
             detail=f"Deployment is not healthy. Current status: {deployment.status}"
         )
 
-    health_base_url = settings.model_serving_url.rstrip("/")
+    try:
+        health_base_url = deployment_endpoint(deployment)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Deployment runtime is not configured.",
+        ) from exc
 
     start_time = time.perf_counter()
 
@@ -1172,13 +1310,26 @@ def predict_using_deployment(
             ),
             latency_ms=latency_ms,
             success=False,
-            error_message=str(exc)
+            error_message="Model serving request failed."
         )
+
+        if (
+            isinstance(exc, requests.HTTPError)
+            and exc.response is not None
+            and exc.response.status_code in {400, 422}
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Prediction input was rejected. Check that each record "
+                    "contains the model's feature columns with valid values."
+                ),
+            ) from exc
 
         raise HTTPException(
             status_code=502,
-            detail=f"Model serving request failed: {str(exc)}"
-        )
+            detail="Model serving request failed.",
+        ) from exc
 
     latency_ms = (
         time.perf_counter() - start_time
@@ -1272,7 +1423,10 @@ def predict_using_deployment(
 
     except Exception as exc:
         db.rollback()
-        logger.exception("Production drift monitoring failed")
+        logger.error(
+            "Production drift monitoring failed (%s)",
+            type(exc).__name__,
+        )
         drift_monitoring = {
             "status": "failed",
             "message": "Drift monitoring could not be completed."
@@ -1321,6 +1475,48 @@ def get_deployment_details(
         "created_at": deployment.created_at,
         "updated_at": deployment.updated_at
     }
+
+
+@app.get("/api/v1/deployments/{deployment_id}/status")
+def get_deployment_status(
+    deployment_id: str,
+    db: Session = Depends(get_db),
+):
+    try:
+        return get_deployment_runtime_status(db, deployment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/deployments/{deployment_id}/restart")
+def restart_deployment(
+    deployment_id: str,
+    db: Session = Depends(get_db),
+):
+    deployment = (
+        db.query(Deployment)
+        .filter(Deployment.id == deployment_id)
+        .first()
+    )
+    if not deployment:
+        raise HTTPException(status_code=404, detail="Deployment not found.")
+
+    try:
+        runtime = operate_deployment_runtime(deployment, "restart")
+        deployment.status = "running"
+        deployment.error_message = None
+        db.commit()
+        return {
+            "status": "success",
+            "deployment_id": deployment.id,
+            "deployment_status": deployment.status,
+            "runtime": runtime,
+            "message": "Deployment restarted. Health check required.",
+        }
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
 @app.post("/api/v1/deployments/{deployment_id}/stop")
 def stop_deployment(
     deployment_id: str,
@@ -1339,18 +1535,22 @@ def stop_deployment(
         )
 
     if deployment.status == "stopped":
-        raise HTTPException(
-            status_code=400,
-            detail="Deployment is already stopped."
-        )
+        raise HTTPException(status_code=400, detail="Deployment is already stopped.")
 
-    if deployment.status not in ["healthy", "running", "pending"]:
+    if deployment.status not in ["healthy", "running", "pending", "failed"]:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot stop deployment with status: {deployment.status}"
         )
 
+    try:
+        operate_deployment_runtime(deployment, "stop")
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     deployment.status = "stopped"
+    deployment.error_message = None
 
     db.commit()
     db.refresh(deployment)
@@ -1379,13 +1579,20 @@ def start_deployment(
             detail="Deployment not found."
         )
 
-    if deployment.status != "stopped":
+    if deployment.status not in ["stopped", "failed"]:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot start deployment with status: {deployment.status}"
         )
 
+    try:
+        operate_deployment_runtime(deployment, "start")
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     deployment.status = "running"
+    deployment.error_message = None
 
     db.commit()
     db.refresh(deployment)

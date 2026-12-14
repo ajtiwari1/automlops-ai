@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+MAX_DATASET_UPLOAD_BYTES = 100 * 1024 * 1024
 
 
 async def upload_dataset(
@@ -35,7 +36,14 @@ async def upload_dataset(
             detail="Only CSV, XLSX and XLS files are supported",
         )
 
-    content = await file.read()
+    content = await file.read(MAX_DATASET_UPLOAD_BYTES + 1)
+
+    if len(content) > MAX_DATASET_UPLOAD_BYTES:
+        await file.close()
+        raise HTTPException(
+            status_code=413,
+            detail="Dataset exceeds the 100 MiB upload limit.",
+        )
 
     if not content:
         raise HTTPException(
@@ -54,8 +62,8 @@ async def upload_dataset(
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Unable to read dataset: {str(exc)}",
-        )
+            detail="Unable to read dataset. Verify the file format and contents.",
+        ) from exc
 
     if df.empty:
         raise HTTPException(
@@ -126,9 +134,10 @@ async def upload_dataset(
                 Bucket=settings.dataset_bucket,
                 Key=object_key,
             )
-        except Exception:
-            logger.exception(
-                "Could not remove dataset object after upload failure"
+        except Exception as cleanup_error:
+            logger.error(
+                "Could not remove dataset object after upload failure (%s)",
+                type(cleanup_error).__name__,
             )
 
         raise

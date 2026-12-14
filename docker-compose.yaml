@@ -15,11 +15,18 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-automlops}
 
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
+    mem_limit: ${POSTGRES_MEMORY_LIMIT:-768m}
+    cpus: ${POSTGRES_CPU_LIMIT:-1.0}
+    security_opt:
+      - no-new-privileges:true
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - host-access
+      - data
 
     healthcheck:
       test:
@@ -39,17 +46,24 @@ services:
     restart: unless-stopped
 
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
 
     command: server /data --console-address ":9001"
 
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    mem_limit: ${MINIO_MEMORY_LIMIT:-512m}
+    cpus: ${MINIO_CPU_LIMIT:-0.5}
+    security_opt:
+      - no-new-privileges:true
 
     volumes:
       - minio_data:/data
+    networks:
+      - host-access
+      - data
 
     healthcheck:
       test: ["CMD", "silo", "healthcheck", "ready"]
@@ -63,7 +77,9 @@ services:
   # 3. AUTOMATIC S3 BUCKET INITIALIZATION
   # ==========================================
   minio-init:
-    image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    build:
+      context: ./mlflow_setup
+      dockerfile: Dockerfile
     container_name: automlops-minio-init
     restart: "no"
 
@@ -72,16 +88,13 @@ services:
         condition: service_healthy
 
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
 
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        silo alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
-        silo mb --ignore-existing local/automlops-datasets
-        silo mb --ignore-existing local/mlflow-artifacts
-        echo "S3 buckets initialized successfully"
+    command: ["python", "/mlflow/init_buckets.py"]
+    networks:
+      - data
 
 
   # ==========================================
@@ -100,12 +113,16 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       MLFLOW_S3_ENDPOINT_URL: http://minio:9000
 
-      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
       AWS_DEFAULT_REGION: us-east-1
 
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
+    mem_limit: ${MLFLOW_MEMORY_LIMIT:-3g}
+    cpus: ${MLFLOW_CPU_LIMIT:-1.5}
+    security_opt:
+      - no-new-privileges:true
 
     depends_on:
       postgres:
@@ -113,6 +130,9 @@ services:
 
       minio-init:
         condition: service_completed_successfully
+    networks:
+      - host-access
+      - data
 
 
   # ==========================================
@@ -128,31 +148,42 @@ services:
 
     environment:
       PROJECT_NAME: AutoMLOps-AI
-      ENVIRONMENT: ${ENVIRONMENT:-development}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
 
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-automlops}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-automlops}
 
       MLFLOW_TRACKING_URI: http://mlflow:5001
       MLFLOW_EXPERIMENT_NAME: automlops-experiments
-      MODEL_SERVING_URL: http://model-serving:8001
+      MODEL_SERVING_URL: http://host.docker.internal:8001
+      LEGACY_MODEL_URI: ${LEGACY_MODEL_URI:-models:/m-cf235a621d65467ebfcc8cc7f7f3dbd2}
+      LEGACY_HOST_PORT: 8001
+      DEPLOYMENT_CONTROLLER_URL: http://host.docker.internal:19000
+      DEPLOYMENT_CONTROLLER_TOKEN: ${DEPLOYMENT_CONTROLLER_TOKEN:?Set a unique DEPLOYMENT_CONTROLLER_TOKEN in .env}
 
       MINIO_ENDPOINT: http://minio:9000
-      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
 
       DATASET_BUCKET: automlops-datasets
 
-      API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:-}
+      API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:?Set a unique API_ACCESS_TOKEN in .env}
+      API_READONLY_TOKEN: ${API_READONLY_TOKEN:?Set a unique API_READONLY_TOKEN in .env}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
       OPENAI_MODEL: ${OPENAI_MODEL:-}
 
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    mem_limit: ${API_MEMORY_LIMIT:-3g}
+    cpus: ${API_CPU_LIMIT:-2.0}
 
     volumes:
       - ./app:/app
       - ./storage:/app/storage
+    networks:
+      - data
+      - frontend
+      - egress
 
     depends_on:
       postgres:
@@ -164,8 +195,10 @@ services:
       mlflow:
         condition: service_started
 
-      model-serving:
-        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   frontend:
     build:
@@ -176,38 +209,18 @@ services:
     restart: unless-stopped
 
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    mem_limit: ${FRONTEND_MEMORY_LIMIT:-256m}
+    cpus: ${FRONTEND_CPU_LIMIT:-0.25}
+    security_opt:
+      - no-new-privileges:true
 
     depends_on:
       api:
         condition: service_started
-
-  model-serving:
-    build:
-      context: ./app
-      dockerfile: Dockerfile
-
-    container_name: automlops-model-serving
-    restart: unless-stopped
-
-    environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5001
-      MODEL_URI: models:/m-cf235a621d65467ebfcc8cc7f7f3dbd2
-
-    command:
-      - uvicorn
-      - serving.main:app
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8001"
-
-    volumes:
-      - ./app:/app
-
-    depends_on:
-      mlflow:
-        condition: service_started
+    networks:
+      - ingress
+      - frontend
 
 # ==========================================
 # 6. PERSISTENT VOLUMES
@@ -215,3 +228,18 @@ services:
 volumes:
   postgres_data:
   minio_data:
+
+networks:
+  data:
+    internal: true
+  frontend:
+    internal: true
+  egress:
+  ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  host-access:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

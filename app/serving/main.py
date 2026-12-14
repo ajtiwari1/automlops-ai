@@ -57,7 +57,7 @@ def load_registered_model():
 
     except Exception as exc:
         model_load_error = "Serving model could not be loaded."
-        logger.exception("Serving model loading failed")
+        logger.error("Serving model loading failed (%s)", type(exc).__name__)
 
 
 @app.get("/health")
@@ -68,10 +68,14 @@ def health():
             detail="Serving model is not available.",
         )
 
-    return {
+    health_response = {
         "status": "healthy",
         "model_loaded": True,
     }
+    deployment_id = os.getenv("DEPLOYMENT_ID")
+    if deployment_id:
+        health_response["deployment_id"] = deployment_id
+    return health_response
 
 
 @app.post("/predict")
@@ -95,7 +99,7 @@ def predict(request: PredictionRequest):
         }
 
     except Exception as exc:
-        logger.exception("Prediction request failed")
+        logger.error("Prediction request failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=400,
             detail="Prediction failed. Check input features and values."
