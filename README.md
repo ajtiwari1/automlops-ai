@@ -63,6 +63,27 @@ container, network, model URI, and loopback host port (default 8002).
 - Git
 - At least one CSV or Excel tabular dataset for the upload workflow
 
+## CI/CD
+
+GitHub Actions runs on pull requests and pushes to any branch or version tags
+(`v*`). It runs the API and deployment-controller tests, builds the frontend,
+validates both Compose configurations, and builds all Docker images. Pull
+requests and non-`main` branch pushes only build images; pushes to `main` and
+version tags publish them to GitHub Container Registry (GHCR) after every
+check passes. Published packages are named
+`ghcr.io/ajtiwari1/automlops-ai-api`,
+`ghcr.io/ajtiwari1/automlops-ai-model-serving`,
+`ghcr.io/ajtiwari1/automlops-ai-frontend`,
+`ghcr.io/ajtiwari1/automlops-ai-mlflow`, and
+`ghcr.io/ajtiwari1/automlops-ai-deployment-controller`, tagged with the branch
+or version and commit SHA.
+
+The workflow uses GitHub's short-lived `GITHUB_TOKEN` to publish packages; it
+does not need application secrets and does not deploy to a running
+environment. GHCR package visibility and access are controlled in the
+repository's GitHub package settings. The local Lima runtime can still be
+started with `scripts/start-rootless-deployment-runtime.sh`.
+
 ## Configure and start
 
 1. Copy the example environment file and configure distinct secrets. Generate
