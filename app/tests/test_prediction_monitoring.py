@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+import requests
 from pydantic import ValidationError
 from httpx import ASGITransport, AsyncClient
 
@@ -57,7 +58,13 @@ def setup_prediction_dependencies(monkeypatch, records):
         id="deployment-1",
         registry_id="registry-1",
         status="healthy",
-        configuration={"model_uri": "model-uri"},
+        configuration={
+            "model_uri": "model-uri",
+            "runtime": {
+                "internal_endpoint_url": main.settings.model_serving_url,
+                "legacy": True,
+            },
+        },
         deployment_name="test-deployment",
     )
     registry = SimpleNamespace(
@@ -170,6 +177,30 @@ def test_insufficient_batch_does_not_load_or_persist_drift(
     assert response["prediction_result"]["prediction_count"] == 29
     assert response["drift_monitoring"]["status"] == "insufficient_data"
     assert response["drift_monitoring"]["production_rows"] == 29
+
+
+def test_model_input_rejection_is_reported_as_bad_request(monkeypatch):
+    database = setup_prediction_dependencies(
+        monkeypatch,
+        [{"feature": "invalid"}],
+    )
+    downstream_response = requests.Response()
+    downstream_response.status_code = 400
+
+    def reject_prediction(*_args, **_kwargs):
+        raise requests.HTTPError(response=downstream_response)
+
+    monkeypatch.setattr(main.requests, "post", reject_prediction)
+
+    with pytest.raises(main.HTTPException) as error:
+        main.predict_using_deployment(
+            "deployment-1",
+            PredictionRequest(records=[{"feature": "invalid"}]),
+            database,
+        )
+
+    assert error.value.status_code == 400
+    assert "feature columns" in error.value.detail
 
 
 def test_sufficient_batch_persists_drift_report(monkeypatch):

@@ -1,11 +1,22 @@
 
 import uuid
-
+import logging
 from sqlalchemy.orm import Session
+from fastapi import HTTPException
 
 from models import ModelRegistry, Deployment
 from config import settings
 import requests
+from services.deployment_runtime import (
+    create_deployment_runtime,
+    deployment_endpoint,
+    inspect_deployment_runtime,
+    is_legacy_deployment,
+    remove_deployment_runtime,
+)
+
+
+logger = logging.getLogger(__name__)
 
 def validate_deployment_port(
     db: Session,
@@ -37,7 +48,7 @@ def create_deployment(
     registry_id: str,
     deployment_name: str,
     environment: str = "development",
-    host_port: int = 8001,
+    host_port: int = 8002,
 ):
     # 1. Find registered model
     registered_model = (
@@ -57,6 +68,12 @@ def create_deployment(
 
     if not registered_model.mlflow_model_uri:
         raise ValueError("MLflow model URI is missing.")
+
+    if host_port == settings.legacy_host_port:
+        raise ValueError(
+            f"Port {settings.legacy_host_port} is reserved for the existing "
+            "model-serving deployment."
+        )
 
     # 3. Prevent duplicate active deployment
     # Validate deployment port availability
@@ -86,7 +103,7 @@ def create_deployment(
         deployment_name=deployment_name,
         environment=environment,
         status="pending",
-        container_image="automlops-model-serving:latest",
+        container_image="automlops-ai-model-serving:latest",
         endpoint_url=f"http://localhost:{host_port}",
         host_port=host_port,
         configuration={
@@ -102,10 +119,50 @@ def create_deployment(
     db.commit()
     db.refresh(deployment)
 
+    runtime = None
+    try:
+        runtime = create_deployment_runtime(deployment)
+        deployment.configuration = {
+            **(deployment.configuration or {}),
+            "runtime": {
+                "container_name": runtime["container_name"],
+                "container_id": runtime["container_id"],
+                "internal_endpoint_url": runtime["internal_endpoint_url"],
+                "legacy": False,
+            },
+        }
+        deployment.status = "running"
+        deployment.error_message = None
+        db.commit()
+        db.refresh(deployment)
+    except Exception as exc:
+        logger.error(
+            "Could not start deployment %s (%s)",
+            deployment.id,
+            type(exc).__name__,
+        )
+        if runtime:
+            try:
+                remove_deployment_runtime(deployment)
+            except Exception as cleanup_error:
+                logger.error(
+                    "Could not clean up incomplete deployment %s (%s)",
+                    deployment.id,
+                    type(cleanup_error).__name__,
+                )
+        db.rollback()
+        failed_deployment = (
+            db.query(Deployment)
+            .filter(Deployment.id == deployment.id)
+            .first()
+        )
+        if failed_deployment:
+            failed_deployment.status = "failed"
+            failed_deployment.error_message = "Deployment container startup failed."
+            db.commit()
+        raise
+
     return deployment
-
-
-
 
 
 def check_deployment_health(db: Session, deployment_id: str):
@@ -119,15 +176,10 @@ def check_deployment_health(db: Session, deployment_id: str):
     if not deployment:
         raise ValueError("Deployment not found.")
 
-    if not deployment.endpoint_url:
-        raise ValueError("Deployment endpoint URL is missing.")
-
-    if deployment.endpoint_url.startswith(
-        ("http://localhost", "http://127.0.0.1")
-    ):
-        health_base_url = settings.model_serving_url.rstrip("/")
-    else:
-        health_base_url = deployment.endpoint_url.rstrip("/")
+    try:
+        health_base_url = deployment_endpoint(deployment)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
     health_url = f"{health_base_url}/health"
 
@@ -149,6 +201,16 @@ def check_deployment_health(db: Session, deployment_id: str):
                 "Serving endpoint is reachable, but the model is not healthy."
             )
 
+        runtime = (deployment.configuration or {}).get("runtime") or {}
+        if (
+            not runtime.get("legacy")
+            and not is_legacy_deployment(deployment)
+            and health_data.get("deployment_id") != deployment.id
+        ):
+            raise ValueError(
+                "Serving endpoint does not match the requested deployment."
+            )
+
         deployment.status = "healthy"
         deployment.error_message = None
 
@@ -162,7 +224,7 @@ def check_deployment_health(db: Session, deployment_id: str):
             "health": health_data
         }
 
-    except Exception as exc:
+    except requests.RequestException as exc:
         db.rollback()
 
         deployment = (
@@ -177,6 +239,84 @@ def check_deployment_health(db: Session, deployment_id: str):
             db.commit()
 
         raise ValueError(
-            f"Deployment health check failed: {str(exc)}"
+            f"Deployment health check failed: {type(exc).__name__}."
+        ) from exc
+    except ValueError as exc:
+        db.rollback()
+        deployment = (
+            db.query(Deployment)
+            .filter(Deployment.id == deployment_id)
+            .first()
         )
+        if deployment:
+            deployment.status = "failed"
+            deployment.error_message = str(exc)
+            db.commit()
+        raise
 
+
+def get_deployment_runtime_status(db: Session, deployment_id: str):
+    deployment = (
+        db.query(Deployment)
+        .filter(Deployment.id == deployment_id)
+        .first()
+    )
+    if not deployment:
+        raise ValueError("Deployment not found.")
+
+    try:
+        runtime = inspect_deployment_runtime(deployment)
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            raise
+        db.rollback()
+        deployment.status = "failed"
+        deployment.error_message = "Deployment container is unavailable."
+        db.commit()
+        return {
+            "deployment_id": deployment.id,
+            "deployment_name": deployment.deployment_name,
+            "status": "failed",
+            "runtime": {"error": deployment.error_message},
+        }
+    except Exception as exc:
+        db.rollback()
+        deployment.status = "failed"
+        deployment.error_message = "Deployment runtime is unavailable."
+        db.commit()
+        raise ValueError(deployment.error_message) from exc
+
+    runtime_status = runtime.get("container_status")
+    if runtime_status in {"created", "running", "restarting"}:
+        try:
+            health = check_deployment_health(db, deployment_id)
+            return {
+                **health,
+                "runtime": runtime,
+            }
+        except ValueError:
+            deployment = (
+                db.query(Deployment)
+                .filter(Deployment.id == deployment_id)
+                .first()
+            )
+            return {
+                "deployment_id": deployment_id,
+                "status": deployment.status if deployment else "failed",
+                "runtime": runtime,
+            }
+
+    deployment.status = (
+        "stopped" if runtime_status == "exited" else "failed"
+    )
+    deployment.error_message = (
+        None if deployment.status == "stopped"
+        else f"Serving container state: {runtime_status or 'unknown'}."
+    )
+    db.commit()
+    return {
+        "deployment_id": deployment.id,
+        "deployment_name": deployment.deployment_name,
+        "status": deployment.status,
+        "runtime": runtime,
+    }

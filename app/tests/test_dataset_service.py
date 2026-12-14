@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 from starlette.datastructures import UploadFile
+from fastapi import HTTPException
 
 import services.dataset_service as dataset_service
 
@@ -74,3 +75,21 @@ def test_download_paths_do_not_collide_for_equal_filenames(monkeypatch):
     assert first != second
     assert first.endswith("/data.csv")
     assert second.endswith("/data.csv")
+
+
+@pytest.mark.asyncio
+async def test_dataset_upload_rejects_files_over_configured_limit(monkeypatch):
+    storage = Mock()
+    monkeypatch.setattr(dataset_service, "s3_client", storage)
+    monkeypatch.setattr(dataset_service, "MAX_DATASET_UPLOAD_BYTES", 8)
+    upload = UploadFile(
+        filename="too-large.csv",
+        file=BytesIO(b"column\nvalue\n"),
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await dataset_service.upload_dataset(upload, FakeDatabase())
+
+    assert error.value.status_code == 413
+    storage.upload_fileobj.assert_not_called()
+    assert upload.file.closed

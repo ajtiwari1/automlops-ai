@@ -1,9 +1,12 @@
+import logging
+
 import mlflow
 
 from config import settings
 
 
 mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
+logger = logging.getLogger(__name__)
 
 
 def log_prediction_trace(
@@ -51,5 +54,5 @@ def log_prediction_trace(
         return True
 
     except Exception as exc:
-        print(f"MLflow tracing failed: {exc}")
+        logger.error("MLflow prediction tracing failed (%s)", type(exc).__name__)
         return False
