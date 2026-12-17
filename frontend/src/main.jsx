@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
 
@@ -25,6 +25,40 @@ async function api(path, options = {}) {
     throw new Error(message)
   }
   return data
+}
+
+async function downloadFile(path, formData, filename) {
+  const headers = new Headers()
+  const token = sessionStorage.getItem('automlops_token')
+  if (token) headers.set('Authorization', 'Bearer ' + token)
+
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  })
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    const detail = data?.detail ?? data?.message
+    throw new Error(
+      typeof detail === 'string'
+        ? detail
+        : detail != null
+          ? JSON.stringify(detail)
+          : `Request failed (${response.status})`,
+    )
+  }
+
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
 }
 
 function formatDate(value) {
@@ -139,6 +173,7 @@ function Datasets({ notify }) {
   const [selected, setSelected] = useState(null)
   const [analysis, setAnalysis] = useState(null)
   const [target, setTarget] = useState('')
+  const [cleaning, setCleaning] = useState(false)
   const selectedTarget = analysis?.target_details?.find(
     item => item.column_name === target
   )
@@ -172,6 +207,36 @@ function Datasets({ notify }) {
     } catch (e) { notify(e.message, 'error') }
   }
 
+  async function cleanupSelectedDataset() {
+    if (!selected || cleaning) return
+    const confirmed = window.confirm(
+      `Permanently remove "${selected.name}", its analyses and training history, ` +
+      'MLflow models and artifacts, and related deployments? This cannot be undone.',
+    )
+    if (!confirmed) return
+
+    setCleaning(true)
+    try {
+      const result = await api(
+        `/api/v1/datasets/${selected.id}/cleanup`,
+        { method: 'POST' },
+      )
+      setSelected(null)
+      setAnalysis(null)
+      setTarget('')
+      await load()
+      notify(
+        `Cleanup complete: removed ${result.deleted.dataset} dataset, ` +
+        `${result.deleted.mlflow_models} model(s), and ` +
+        `${result.deleted.deployments} deployment(s).`,
+      )
+    } catch (e) {
+      notify(e.message, 'error')
+    } finally {
+      setCleaning(false)
+    }
+  }
+
   return <>
     <Panel title="Upload dataset" subtitle="CSV, XLSX, or XLS">
       <form className="upload" onSubmit={upload}><label><Icon name="upload" /><strong>{file ? file.name : 'Choose a dataset'}</strong><span>{file ? bytes(file.size) : 'Maximum in-memory upload supported'}</span><input type="file" accept=".csv,.xlsx,.xls" onChange={e => setFile(e.target.files[0])} /></label><button className="primary" disabled={!file || uploading}>{uploading ? 'Uploading…' : 'Upload dataset'}</button></form>
@@ -181,7 +246,7 @@ function Datasets({ notify }) {
         {datasets.length ? <div className="table"><div className="tr th"><span>Name</span><span>Shape</span><span>Size</span><span>Added</span></div>{datasets.map(d => <button className={`tr ${selected?.id === d.id ? 'selected' : ''}`} key={d.id} onClick={() => { setSelected(d); setAnalysis(null); setTarget('') }}><strong>{d.name}</strong><span>{d.row_count} × {d.column_count}</span><span>{bytes(d.size_bytes)}</span><span>{formatDate(d.created_at)}</span></button>)}</div> : <Empty text="Upload your first dataset" />}
       </Panel>
       <Panel title="Dataset workflow" subtitle="Profile and select a target">
-        {selected ? <div className="workflow"><div className="workflow-name"><div className="filebadge">{selected.file_type?.toUpperCase()}</div><strong>{selected.name}</strong></div><button onClick={() => analyze(selected)}>Run analysis</button>{analysis?.target_details && <><label>Target column<select value={target} onChange={e => setTarget(e.target.value)}><option value="">Select a target</option>{analysis.target_details.map(t => <option key={t.column_name} value={t.column_name}>{t.column_name}</option>)}</select></label>{selectedTarget && <label>Problem type<input value={selectedTarget.problem_type.replaceAll('_', ' ')} readOnly /></label>}<button className="primary" disabled={!selectedTarget} onClick={selectTarget}>Select target</button>{analysis.data_quality && <div className="quality"><div><span>Rows</span><strong>{analysis.data_quality.row_count}</strong></div><div><span>Duplicates</span><strong>{analysis.data_quality.duplicate_rows}</strong></div><div><span>Missing</span><strong>{analysis.data_quality.total_missing_values}</strong></div></div>}</>} </div> : <Empty text="Select a dataset" />}
+        {selected ? <div className="workflow"><div className="workflow-name"><div className="filebadge">{selected.file_type?.toUpperCase()}</div><strong>{selected.name}</strong></div><button onClick={() => analyze(selected)}>Run analysis</button>{analysis?.target_details && <><label>Target column<select value={target} onChange={e => setTarget(e.target.value)}><option value="">Select a target</option>{analysis.target_details.map(t => <option key={t.column_name} value={t.column_name}>{t.column_name}</option>)}</select></label>{selectedTarget && <label>Problem type<input value={selectedTarget.problem_type.replaceAll('_', ' ')} readOnly /></label>}<button className="primary" disabled={!selectedTarget} onClick={selectTarget}>Select target</button>{analysis.data_quality && <div className="quality"><div><span>Rows</span><strong>{analysis.data_quality.row_count}</strong></div><div><span>Duplicates</span><strong>{analysis.data_quality.duplicate_rows}</strong></div><div><span>Missing</span><strong>{analysis.data_quality.total_missing_values}</strong></div></div>}</>}<div className="cleanup-action"><p>Removes the uploaded file, training history, MLflow models, and related deployments.</p><button className="danger" disabled={cleaning} onClick={cleanupSelectedDataset}>{cleaning ? 'Cleaning…' : 'Clean dataset and models'}</button></div></div> : <Empty text="Select a dataset" />}
       </Panel>
     </div>
   </>
@@ -191,17 +256,36 @@ function Training({ notify }) {
   const [datasets, setDatasets] = useState([])
   const [datasetId, setDatasetId] = useState('')
   const [plan, setPlan] = useState(null)
+  const [featureSelectionConfig, setFeatureSelectionConfig] = useState({
+    enable_feature_selection: true,
+    missing_threshold: 0.5,
+    correlation_threshold: 0.95,
+    enable_identifier_detection: true,
+    enable_duplicate_detection: true,
+    enable_constant_detection: true,
+    enable_model_based_selection: false,
+    feature_selection_mode: 'automatic',
+  })
+  const [featureChoices, setFeatureChoices] = useState([])
+  const [featuresApproved, setFeaturesApproved] = useState(false)
   const [runs, setRuns] = useState([])
   const [candidates, setCandidates] = useState([])
   const [running, setRunning] = useState(false)
+  const [trainingJob, setTrainingJob] = useState(null)
+  const trainingSocket = useRef(null)
   const [release, setRelease] = useState(null)
   const [requestedBy, setRequestedBy] = useState('')
   const [reviewedBy, setReviewedBy] = useState('')
 
   useEffect(() => { api('/api/v1/datasets').then(d => setDatasets(d.datasets || [])).catch(e => notify(e.message, 'error')) }, [])
+  useEffect(() => () => {
+    trainingSocket.current?.close()
+    trainingSocket.current = null
+  }, [])
 
   async function loadRuns(id) {
-    setDatasetId(id); setRuns([]); setCandidates([]); setPlan(null); setRelease(null)
+    setDatasetId(id); setRuns([]); setCandidates([]); setPlan(null); setRelease(null); setFeatureChoices([]); setFeaturesApproved(false)
+    setTrainingJob(null)
     if (!id) return
     try {
       const result = await api(`/api/v1/datasets/${id}/training-runs`); setRuns(result.training_runs || [])
@@ -209,15 +293,133 @@ function Training({ notify }) {
   }
 
   async function generatePlan() {
-    try { setPlan((await api(`/api/v1/datasets/${datasetId}/training-plan`, { method: 'POST' })).training_plan); notify('Training plan generated') } catch (e) { notify(e.message, 'error') }
+    try {
+      const response = await api(`/api/v1/datasets/${datasetId}/training-plan`, {
+        method: 'POST',
+        body: JSON.stringify(featureSelectionConfig),
+      })
+      setPlan(response.training_plan)
+      const featureReport = response.training_plan.feature_selection
+      setFeatureChoices(
+        featureReport?.selected_features?.length
+          ? featureReport.selected_features
+          : featureReport?.recommended_features || [],
+      )
+      setFeaturesApproved(false)
+      notify('Training plan generated')
+    } catch (e) { notify(e.message, 'error') }
   }
 
   async function train() {
     setRunning(true)
+    setTrainingJob({
+      status: 'queued',
+      message: 'Submitting training job…',
+    })
     try {
-      const result = await api(`/api/v1/datasets/${datasetId}/train`, { method: 'POST' })
-      notify(`Training completed: ${result.training_report.best_algorithm}`); await loadRuns(datasetId)
-    } catch (e) { notify(e.message, 'error') } finally { setRunning(false) }
+      const selectable = plan?.feature_selection?.selectable_features || []
+      const excluded = featureSelectionConfig.feature_selection_mode === 'automatic'
+        ? []
+        : selectable.filter(feature => !featureChoices.includes(feature))
+      const request = {
+        ...featureSelectionConfig,
+        excluded_features: excluded,
+      }
+      if (featureSelectionConfig.feature_selection_mode === 'manual') {
+        request.included_features = featureChoices
+      } else if (featureSelectionConfig.feature_selection_mode === 'approval_based') {
+        request.approved_features = featureChoices
+      }
+      const result = await api(`/api/v1/datasets/${datasetId}/training-jobs`, {
+        method: 'POST',
+        body: JSON.stringify(request),
+      })
+      setTrainingJob(result)
+
+      let terminal = false
+      let retryTimer
+      const finish = async update => {
+        setTrainingJob(update)
+        if (update.status !== 'completed' && update.status !== 'failed') return
+        terminal = true
+        setRunning(false)
+        clearTimeout(retryTimer)
+        trainingSocket.current?.close()
+        if (update.status === 'completed') {
+          notify(`Model training completed: ${update.best_algorithm}`)
+          try {
+            const history = await api(`/api/v1/datasets/${datasetId}/training-runs`)
+            setRuns(history.training_runs || [])
+          } catch (error) {
+            notify(`Training completed, but run history could not be refreshed: ${error.message}`, 'error')
+          }
+        } else {
+          notify(update.message || 'Model training failed.', 'error')
+        }
+      }
+      const pollStatus = async () => {
+        if (terminal) return
+        try {
+          await finish(await api(`/api/v1/training-jobs/${result.job_id}`))
+        } catch (error) {
+          setTrainingJob(current => ({
+            ...current,
+            message: `Live updates disconnected; reconnecting… (${error.message})`,
+          }))
+        }
+        if (!terminal) retryTimer = setTimeout(pollStatus, 2500)
+      }
+      const token = sessionStorage.getItem('automlops_token')
+      const socketScheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const socket = new WebSocket(
+        `${socketScheme}//${window.location.host}${result.websocket_path}`,
+        ['automlops.v1', `token.${token || ''}`],
+      )
+      trainingSocket.current = socket
+      socket.onmessage = event => {
+        try {
+          finish(JSON.parse(event.data))
+        } catch {
+          setTrainingJob(current => ({
+            ...current,
+            message: 'Received an invalid training status update.',
+          }))
+        }
+      }
+      socket.onerror = () => {
+        if (!terminal) {
+          setTrainingJob(current => ({
+            ...current,
+            message: 'Live updates disconnected; checking training status…',
+          }))
+        }
+      }
+      socket.onclose = () => {
+        if (!terminal && trainingSocket.current === socket) {
+          retryTimer = setTimeout(pollStatus, 1000)
+        }
+      }
+    } catch (e) {
+      setTrainingJob({ status: 'failed', message: e.message })
+      notify(e.message, 'error')
+      setRunning(false)
+    }
+  }
+
+  function updateFeatureSelectionConfig(key, value) {
+    setFeatureSelectionConfig(current => ({ ...current, [key]: value }))
+    setPlan(null)
+    setFeatureChoices([])
+    setFeaturesApproved(false)
+  }
+
+  function toggleFeature(feature) {
+    setFeatureChoices(current => (
+      current.includes(feature)
+        ? current.filter(item => item !== feature)
+        : [...current, feature]
+    ))
+    setFeaturesApproved(false)
   }
 
   async function openCandidates(run) {
@@ -300,9 +502,81 @@ function Training({ notify }) {
     }
   }
 
+  const selectableFeatures = plan?.feature_selection?.selectable_features || []
+  const displayedFeatureCount = featureSelectionConfig.feature_selection_mode === 'automatic'
+    ? plan?.feature_selection?.selected_feature_count ?? 0
+    : featureChoices.length
+  const canTrain = Boolean(
+    datasetId
+    && plan
+    && !running
+    && (
+      featureSelectionConfig.feature_selection_mode === 'automatic'
+      || (
+        featureChoices.length > 0
+        && (
+          featureSelectionConfig.feature_selection_mode !== 'approval_based'
+          || featuresApproved
+        )
+      )
+    ),
+  )
+
   return <>
-    <Panel title="Training control" subtitle="Generate a plan and compare candidate models" action={<div className="inline-actions"><select value={datasetId} onChange={e => loadRuns(e.target.value)}><option value="">Select dataset</option>{datasets.map(d => <option value={d.id} key={d.id}>{d.name}</option>)}</select><button disabled={!datasetId} onClick={generatePlan}>Plan</button><button className="primary" disabled={!datasetId || running} onClick={train}>{running ? 'Training…' : 'Start training'}</button></div>}>
-      {plan ? <div className="plan"><div><span>Target</span><strong>{plan.target_column}</strong></div><div><span>Features</span><strong>{plan.feature_columns?.length || 0}</strong></div><div><span>Algorithms</span><strong>{plan.algorithms?.length || 0}</strong></div><div><span>CV folds</span><strong>{plan.cv_folds}</strong></div></div> : <Empty text="Select a dataset and generate a training plan" />}
+    <Panel title="Training control" subtitle="Review feature selection before training" action={<div className="inline-actions"><select value={datasetId} disabled={running} onChange={e => loadRuns(e.target.value)}><option value="">Select dataset</option>{datasets.map(d => <option value={d.id} key={d.id}>{d.name}</option>)}</select><button disabled={!datasetId || running} onClick={generatePlan}>Analyze features</button><button className="primary" disabled={!canTrain} onClick={train}>{running ? 'Training…' : 'Start training'}</button></div>}>
+      {trainingJob && <div className={`training-job ${trainingJob.status}`}>
+        <Status value={trainingJob.status} />
+        <div><strong>{trainingJob.status === 'completed' ? 'Training finished' : trainingJob.status === 'failed' ? 'Training failed' : 'Training in progress'}</strong>
+          <p>{trainingJob.message}</p>
+        </div>
+      </div>}
+      <div className="feature-config">
+        <label>Selection mode
+          <select value={featureSelectionConfig.feature_selection_mode} onChange={event => updateFeatureSelectionConfig('feature_selection_mode', event.target.value)}>
+            <option value="automatic">Automatic</option>
+            <option value="approval_based">Approval based</option>
+            <option value="manual">Manual</option>
+          </select>
+        </label>
+        <label>Maximum missing fraction
+          <input type="number" min="0" max="1" step="0.05" value={featureSelectionConfig.missing_threshold} onChange={event => updateFeatureSelectionConfig('missing_threshold', Number(event.target.value))} />
+        </label>
+        <label>Correlation warning threshold
+          <input type="number" min="0" max="1" step="0.05" value={featureSelectionConfig.correlation_threshold} onChange={event => updateFeatureSelectionConfig('correlation_threshold', Number(event.target.value))} />
+        </label>
+        {[
+          ['enable_feature_selection', 'Enable automatic feature analysis'],
+          ['enable_identifier_detection', 'Detect likely identifiers'],
+          ['enable_duplicate_detection', 'Detect duplicate columns'],
+          ['enable_constant_detection', 'Detect constant features'],
+          ['enable_model_based_selection', 'Calculate held-out permutation importance'],
+        ].map(([key, label]) => <label className="feature-config-check" key={key}>
+          <input type="checkbox" checked={featureSelectionConfig[key]} onChange={event => updateFeatureSelectionConfig(key, event.target.checked)} />
+          {label}
+        </label>)}
+      </div>
+      {plan ? <>
+        <div className="plan"><div><span>Selected features</span><strong>{displayedFeatureCount}</strong></div><div><span>Excluded features</span><strong>{plan.feature_selection?.excluded_feature_count ?? 0}</strong></div><div><span>Algorithms</span><strong>{plan.algorithms?.length || 0}</strong></div><div><span>CV folds</span><strong>{plan.cv_folds}</strong></div></div>
+        <section className="feature-review">
+          <h3>Feature selection report</h3>
+          <p>Target: {plan.target_column} · Strategy: {plan.feature_selection?.strategy} · Mode: {plan.feature_selection?.mode}</p>
+          {featureSelectionConfig.feature_selection_mode !== 'automatic' && <div className="feature-check-list">
+            {selectableFeatures.map(feature => <label key={feature}>
+              <input type="checkbox" checked={featureChoices.includes(feature)} onChange={() => toggleFeature(feature)} />
+              {feature}
+            </label>)}
+          </div>}
+          {featureSelectionConfig.feature_selection_mode === 'approval_based' && <label className="feature-approval">
+            <input type="checkbox" checked={featuresApproved} onChange={event => setFeaturesApproved(event.target.checked)} />
+            I approve this selected feature list for training
+          </label>}
+          {!!plan.feature_selection?.excluded_features?.length && <details>
+            <summary>Excluded features and reasons ({plan.feature_selection.excluded_features.length})</summary>
+            <ul>{plan.feature_selection.excluded_features.map(item => <li key={`${item.feature}-${item.reason}`}><strong>{item.feature}</strong>: {item.reason}</li>)}</ul>
+          </details>}
+          {!!plan.feature_selection?.warnings?.length && <ul className="feature-warnings">{plan.feature_selection.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
+        </section>
+      </> : <Empty text="Select a dataset, configure feature selection, and analyze features" />}
     </Panel>
     <div className="split"><Panel title="Training runs" subtitle="Execution history">{runs.length ? <div className="table"><div className="tr th"><span>Algorithm</span><span>Status</span><span>Rows</span><span>Opened</span></div>{runs.map(r => <button className="tr" key={r.training_run_id} onClick={() => { openCandidates(r); setRelease(null) }}><strong>{r.best_algorithm || 'Pending'}</strong><Status value={r.status} /><span>{r.training_rows}</span><span>{formatDate(r.created_at)}</span></button>)}</div> : <Empty text="No training runs" />}</Panel><Panel title="Candidates" subtitle="Review candidates and request production releases">{candidates.some(c => c.approval_status === 'approved') && <div className="release-fields"><label>Requested by<input value={requestedBy} onChange={e => setRequestedBy(e.target.value)} placeholder="Your name" /></label><label>Release reviewer<input value={reviewedBy} onChange={e => setReviewedBy(e.target.value)} placeholder="Reviewer name" /></label><p>Candidate approval and production release approval are separate steps.</p></div>}{candidates.length ? <div className="candidate-list">{candidates.map(c => <div className="candidate" key={c.candidate_id}><div><strong>{c.algorithm}</strong><span>Rank #{c.rank} · {c.cv_metric}: {Number(c.cv_score_mean).toFixed(4)}</span></div><Status value={c.approval_status} /><div className="candidate-actions"><button disabled={c.approval_status !== 'pending'} onClick={() => approve(c, 'approved')}>Approve</button><button disabled={c.approval_status !== 'pending'} onClick={() => approve(c, 'rejected')}>Reject</button>{c.approval_status === 'approved' && (!release || release.candidateId !== c.candidate_id) && <button className="primary" onClick={() => requestRelease(c)}>Request release</button>}{release?.candidateId === c.candidate_id && (release.decision ? <Status value={`release ${release.decision}`} /> : <><button className="primary" onClick={() => decideRelease('approved')}>Approve release</button><button onClick={() => decideRelease('rejected')}>Reject release</button></>)}</div></div>)}</div> : <Empty text="Select a training run" />}</Panel></div>
   </>
@@ -362,8 +636,11 @@ function PredictionConsole({ notify }) {
   const [deployments, setDeployments] = useState([])
   const [deploymentId, setDeploymentId] = useState('')
   const [recordsText, setRecordsText] = useState('')
+  const [csvFile, setCsvFile] = useState(null)
+  const csvInput = useRef(null)
   const [result, setResult] = useState(null)
   const [sending, setSending] = useState(false)
+  const [csvSending, setCsvSending] = useState(false)
 
   useEffect(() => {
     api('/api/v1/deployments')
@@ -408,6 +685,29 @@ function PredictionConsole({ notify }) {
     }
   }
 
+  async function submitCsvPrediction(event) {
+    event.preventDefault()
+    if (!csvFile || !deploymentId) return
+
+    setCsvSending(true)
+    try {
+      const formData = new FormData()
+      formData.append('file', csvFile)
+      await downloadFile(
+        `/api/v1/deployments/${deploymentId}/predict/csv`,
+        formData,
+        'predictions.csv',
+      )
+      setCsvFile(null)
+      if (csvInput.current) csvInput.current.value = ''
+      notify('CSV predictions downloaded.')
+    } catch (error) {
+      notify(error.message, 'error')
+    } finally {
+      setCsvSending(false)
+    }
+  }
+
   return <>
     <Panel title="Run prediction" subtitle="Send one or more records to a healthy serving deployment">
       {deployments.length ? <form className="prediction-form" onSubmit={submitPrediction}>
@@ -432,6 +732,22 @@ function PredictionConsole({ notify }) {
         <button className="primary" type="submit" disabled={!deploymentId || !recordsText.trim() || sending}>{sending ? 'Predicting…' : 'Run prediction'}</button>
       </form> : <Empty text="No healthy deployments are available. Create a deployment record and check its health first." />}
     </Panel>
+    {deployments.length > 0 && <Panel title="Predict from CSV" subtitle="Upload a feature CSV and download a copy with predictions">
+      <form className="prediction-form csv-prediction-form" onSubmit={submitCsvPrediction}>
+        <label htmlFor="prediction-csv">CSV file</label>
+        <input
+          ref={csvInput}
+          id="prediction-csv"
+          className="prediction-csv-input"
+          type="file"
+          accept=".csv,text/csv"
+          onChange={event => setCsvFile(event.target.files?.[0] || null)}
+          required
+        />
+        <span className="field-hint">Use the selected healthy deployment. Keep the model’s feature columns and types; do not include the target or an existing prediction column. Maximum file size: 100 MiB.</span>
+        <button className="primary" type="submit" disabled={!deploymentId || !csvFile || csvSending}>{csvSending ? 'Predicting CSV…' : 'Predict and download CSV'}</button>
+      </form>
+    </Panel>}
     {result && <Panel title="Prediction result" subtitle={`${result.prediction_result?.prediction_count ?? 0} record(s)`}>
       <pre className="prediction-result">{JSON.stringify(result, null, 2)}</pre>
     </Panel>}

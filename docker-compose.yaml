@@ -1,4 +1,25 @@
 
+x-api-environment: &api-environment
+  PROJECT_NAME: AutoMLOps-AI
+  ENVIRONMENT: ${ENVIRONMENT:-production}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-automlops}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-automlops}
+  MLFLOW_TRACKING_URI: http://mlflow:5001
+  MLFLOW_EXPERIMENT_NAME: automlops-experiments
+  MODEL_SERVING_URL: http://host.docker.internal:8001
+  LEGACY_MODEL_URI: ${LEGACY_MODEL_URI:-models:/m-cf235a621d65467ebfcc8cc7f7f3dbd2}
+  LEGACY_HOST_PORT: 8001
+  DEPLOYMENT_CONTROLLER_URL: http://host.docker.internal:19000
+  DEPLOYMENT_CONTROLLER_TOKEN: ${DEPLOYMENT_CONTROLLER_TOKEN:?Set a unique DEPLOYMENT_CONTROLLER_TOKEN in .env}
+  MINIO_ENDPOINT: http://minio:9000
+  MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+  MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+  DATASET_BUCKET: automlops-datasets
+  API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:?Set a unique API_ACCESS_TOKEN in .env}
+  API_READONLY_TOKEN: ${API_READONLY_TOKEN:?Set a unique API_READONLY_TOKEN in .env}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
+  OPENAI_MODEL: ${OPENAI_MODEL:-}
+
 services:
 
   # ==========================================
@@ -146,31 +167,7 @@ services:
     container_name: automlops-api
     restart: unless-stopped
 
-    environment:
-      PROJECT_NAME: AutoMLOps-AI
-      ENVIRONMENT: ${ENVIRONMENT:-production}
-
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-automlops}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-automlops}
-
-      MLFLOW_TRACKING_URI: http://mlflow:5001
-      MLFLOW_EXPERIMENT_NAME: automlops-experiments
-      MODEL_SERVING_URL: http://host.docker.internal:8001
-      LEGACY_MODEL_URI: ${LEGACY_MODEL_URI:-models:/m-cf235a621d65467ebfcc8cc7f7f3dbd2}
-      LEGACY_HOST_PORT: 8001
-      DEPLOYMENT_CONTROLLER_URL: http://host.docker.internal:19000
-      DEPLOYMENT_CONTROLLER_TOKEN: ${DEPLOYMENT_CONTROLLER_TOKEN:?Set a unique DEPLOYMENT_CONTROLLER_TOKEN in .env}
-
-      MINIO_ENDPOINT: http://minio:9000
-      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
-      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
-
-      DATASET_BUCKET: automlops-datasets
-
-      API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:?Set a unique API_ACCESS_TOKEN in .env}
-      API_READONLY_TOKEN: ${API_READONLY_TOKEN:?Set a unique API_READONLY_TOKEN in .env}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
-      OPENAI_MODEL: ${OPENAI_MODEL:-}
+    environment: *api-environment
 
     ports:
       - "127.0.0.1:8000:8000"
@@ -195,6 +192,35 @@ services:
       mlflow:
         condition: service_started
 
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  training_worker:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    image: automlops-ai-api
+    container_name: automlops-training-worker
+    command: ["python", "training_worker.py"]
+    restart: unless-stopped
+    environment: *api-environment
+    mem_limit: ${TRAINING_WORKER_MEMORY_LIMIT:-3g}
+    cpus: ${TRAINING_WORKER_CPU_LIMIT:-2.0}
+    volumes:
+      - ./app:/app
+      - ./storage:/app/storage
+    networks:
+      - data
+      - egress
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_started
     security_opt:
       - no-new-privileges:true
     cap_drop:

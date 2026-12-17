@@ -87,10 +87,38 @@ class FakeNetworks:
         return self.by_name[name]
 
 
+class FakeVolume:
+    def __init__(self, name, labels):
+        self.name = name
+        self.attrs = {"Labels": labels}
+        self.removed = False
+
+    def remove(self):
+        self.removed = True
+
+
+class FakeVolumes:
+    def __init__(self):
+        self.by_name = {}
+        self.create_calls = []
+
+    def create(self, name, labels):
+        self.create_calls.append({"name": name, "labels": labels})
+        volume = FakeVolume(name, labels)
+        self.by_name[name] = volume
+        return volume
+
+    def get(self, name):
+        if name not in self.by_name:
+            raise main.NotFound("volume not found")
+        return self.by_name[name]
+
+
 class FakeDockerClient:
     def __init__(self):
         self.containers = FakeContainers()
         self.networks = FakeNetworks()
+        self.volumes = FakeVolumes()
 
 
 class DeploymentControllerTests(unittest.TestCase):
@@ -241,7 +269,15 @@ class DeploymentControllerTests(unittest.TestCase):
             container_config["security_opt"],
             ["no-new-privileges:true"],
         )
-        self.assertIn("/tmp", container_config["tmpfs"])
+        self.assertEqual(
+            container_config["volumes"],
+            {
+                main.deployment_temp_volume_name(deployment_id): {
+                    "bind": "/tmp",
+                    "mode": "rw",
+                },
+            },
+        )
 
     def test_legacy_container_uses_configured_model_and_loopback_port(self):
         legacy = main.ensure_legacy_container(self.client)
@@ -258,6 +294,15 @@ class DeploymentControllerTests(unittest.TestCase):
             ("127.0.0.1", main.LEGACY_HOST_PORT),
         )
         self.assertEqual(container_config["network"], main.LEGACY_NETWORK_NAME)
+        self.assertEqual(
+            container_config["volumes"],
+            {
+                main.LEGACY_TEMP_VOLUME_NAME: {
+                    "bind": "/tmp",
+                    "mode": "rw",
+                },
+            },
+        )
 
     def test_removing_deployment_also_removes_its_isolated_network(self):
         deployment_id = str(uuid4())
@@ -276,6 +321,11 @@ class DeploymentControllerTests(unittest.TestCase):
         self.assertTrue(
             self.client.networks.by_name[
                 main.deployment_network_name(deployment_id)
+            ].removed
+        )
+        self.assertTrue(
+            self.client.volumes.by_name[
+                main.deployment_temp_volume_name(deployment_id)
             ].removed
         )
 

@@ -4,23 +4,11 @@ from typing import Any
 import pandas as pd
 from pandas.api.types import (
     is_numeric_dtype,
-    is_datetime64_any_dtype,
+    is_bool_dtype,
 )
 
+from ml_engine.feature_selection import analyze_features, is_datetime_feature
 from schema.analysis import MLTrainingPlan
-
-
-PII_KEYWORDS = [
-    "name", "email", "phone", "address",
-    "customer_id", "customer id", "ssn",
-    "passport", "account number"
-]
-
-FREE_TEXT_KEYWORDS = [
-    "note", "comment", "description",
-    "feedback", "remarks", "message", "text"
-]
-
 
 
 def build_ml_training_plan(
@@ -29,6 +17,9 @@ def build_ml_training_plan(
     target_column: str,
     problem_type: str,
     previously_excluded: list[str] | None = None,
+    feature_selection_config: dict[str, Any] | None = None,
+    included_features: list[str] | None = None,
+    excluded_features: list[str] | None = None,
 ) -> dict[str, Any]:
 
     # 1. Validate target column
@@ -112,58 +103,41 @@ def build_ml_training_plan(
 
         cv_folds = min(5, minority_class_count)
 
-    # 3. Identify usable features
-    excluded = set(previously_excluded or [])
-    numerical_features = []
-    categorical_features = []
-
-    for column in df.columns:
-
-        if column == target_column:
-            continue
-
-        column_name = str(column)
-        column_lower = column_name.lower()
-        series = df[column]
-
-        if any(keyword in column_lower for keyword in PII_KEYWORDS):
-            excluded.add(column_name)
-            continue
-
-        if any(keyword in column_lower for keyword in FREE_TEXT_KEYWORDS):
-            excluded.add(column_name)
-            continue
-
-        if is_datetime64_any_dtype(series):
-            excluded.add(column_name)
-            continue
-
-        if is_numeric_dtype(series):
-            if series.nunique(dropna=True) <= 1:
-                excluded.add(column_name)
-            else:
-                numerical_features.append(column_name)
-
-        else:
-            unique_count = series.nunique(dropna=True)
-
-            if unique_count <= 1:
-                excluded.add(column_name)
-
-            elif unique_count > 50 or (
-                len(df) > 0 and unique_count / len(df) > 0.5
-            ):
-                excluded.add(column_name)
-
-            else:
-                categorical_features.append(column_name)
-
-    feature_columns = numerical_features + categorical_features
+    feature_selection = analyze_features(
+        dataframe=df,
+        target_column=target_column,
+        config=feature_selection_config,
+        included_features=included_features,
+        excluded_features=excluded_features,
+    )
+    if previously_excluded:
+        feature_selection["warnings"].append(
+            "The prior readiness analysis flagged columns "
+            f"{sorted(set(previously_excluded))}; these were not automatically "
+            "excluded because name-based flags alone are not sufficient."
+        )
+    feature_columns = feature_selection["selected_features"]
+    if not feature_columns:
+        feature_columns = feature_selection["recommended_features"]
 
     if not feature_columns:
         raise ValueError(
             "No usable feature columns found for model training."
         )
+
+    numerical_features = []
+    categorical_features = []
+    datetime_features = []
+    for column in feature_columns:
+        series = df[column]
+        if is_datetime_feature(series):
+            datetime_features.append(column)
+        elif is_bool_dtype(series):
+            categorical_features.append(column)
+        elif is_numeric_dtype(series):
+            numerical_features.append(column)
+        else:
+            categorical_features.append(column)
 
     # 4. Algorithm selection
     if problem_type == "regression":
@@ -250,6 +224,12 @@ def build_ml_training_plan(
             "for categorical features."
         )
 
+    if datetime_features:
+        recommendations.append(
+            "Date features are converted to UTC epoch values before numerical "
+            "imputation and scaling."
+        )
+
     if numerical_features:
         recommendations.append(
             "Use numerical imputation for missing numerical values."
@@ -273,7 +253,13 @@ def build_ml_training_plan(
         feature_columns=feature_columns,
         numerical_features=numerical_features,
         categorical_features=categorical_features,
-        excluded_columns=sorted(excluded),
+        datetime_features=datetime_features,
+        excluded_columns=[
+            item["feature"]
+            for item in feature_selection["excluded_features"]
+        ],
+        feature_selection=feature_selection,
+        feature_selection_config=feature_selection["configuration"],
         algorithms=algorithms,
         validation_strategy=validation_strategy,
         evaluation_metrics=evaluation_metrics,

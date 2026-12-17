@@ -253,6 +253,29 @@ class TrainingRun(Base):
     )
 
 
+class TrainingJob(Base):
+    __tablename__ = "training_jobs"
+
+    id = Column(String(36), primary_key=True)
+    dataset_id = Column(String(36), nullable=False, index=True)
+    status = Column(String(30), nullable=False, default="queued", index=True)
+    message = Column(Text, nullable=False)
+    request_payload = Column(JSON, nullable=False)
+    result = Column(JSON, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+        index=True,
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
 class ModelCandidate(Base):
     __tablename__ = "model_candidates"
 

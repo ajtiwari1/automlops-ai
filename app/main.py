@@ -1,13 +1,26 @@
 
+import asyncio
 import logging
+import io
+import json
 from secrets import compare_digest
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.openapi.utils import get_openapi
 from api.dataset_routes import router as dataset_router
 import requests
 from config import settings
 from database import (
+    SessionLocal,
     check_database,
     create_tables,
     get_database_tables,
@@ -20,7 +33,7 @@ from services.mlflow_service import (
 )
 from sqlalchemy.orm import Session
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from database import get_db
 from orchestrator.workflow import data_analyst_workflow
@@ -30,7 +43,12 @@ from services.analysis_service import (
     get_all_analyses,
 )
 
-from schema.analysis import TargetSelectionRequest,ModelApprovalRequest,ModelReleaseRequest
+from schema.analysis import (
+    FeatureSelectionRequest,
+    TargetSelectionRequest,
+    ModelApprovalRequest,
+    ModelReleaseRequest,
+)
 from schema.prediction_schema import PredictionRequest
 from agents.release_agent import create_release_workflow
 
@@ -43,6 +61,7 @@ from models import (
     Dataset,
     TargetSelection,
     DatasetAnalysis,
+    TrainingJob,
     TrainingRun,
     ModelCandidate,
     ModelRegistry,
@@ -52,6 +71,8 @@ from models import (
 from ml_engine.training import train_models
 
 from services.mlflow_service import log_training_results
+from services.training_jobs import create_job, job_payload
+from services.dataset_cleanup_service import cleanup_dataset
 from ml_engine.evaluation import evaluate_challengers
 from datetime import datetime, timezone
 from services.deployment_service import (
@@ -80,6 +101,7 @@ import pandas as pd
 from sqlalchemy.engine import make_url
 
 logger = logging.getLogger(__name__)
+MAX_PREDICTION_CSV_BYTES = 100 * 1024 * 1024
 
 app = FastAPI(
     title=settings.project_name,
@@ -385,6 +407,14 @@ def list_datasets(db: Session = Depends(get_db)):
     }
 
 
+@app.post("/api/v1/datasets/{dataset_id}/cleanup")
+def cleanup_dataset_resources(
+    dataset_id: str,
+    db: Session = Depends(get_db),
+):
+    return cleanup_dataset(db, dataset_id)
+
+
 @app.get("/api/v1/model-registry")
 def list_model_registry(db: Session = Depends(get_db)):
     records = (
@@ -589,7 +619,8 @@ def select_target(
 @app.post("/api/v1/datasets/{dataset_id}/training-plan")
 def generate_training_plan(
     dataset_id: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    request: FeatureSelectionRequest | None = Body(default=None),
 ):
     # 1. Fetch dataset
     dataset = (
@@ -618,37 +649,41 @@ def generate_training_plan(
             detail="Please select a target before generating a training plan."
         )
 
-    # 3. Fetch latest analysis for excluded columns
-    analysis = (
-        db.query(DatasetAnalysis)
-        .filter(DatasetAnalysis.dataset_id == dataset_id)
-        .order_by(DatasetAnalysis.created_at.desc())
-        .first()
-    )
-
-    excluded_columns = []
-
-    if analysis:
-        excluded_columns = (
-            analysis.report
-            .get("ml_readiness", {})
-            .get("excluded_columns", [])
-        )
-
-    # 4. Download dataset from MinIO
+    # 3. Download dataset from MinIO
     file_path = download_dataset(dataset.storage_uri)
 
-    # 5. Load dataset
+    # 4. Load dataset
     df = load_dataset(file_path)
 
-    # 6. Generate dynamic training plan
-    plan = build_ml_training_plan(
-        dataset_id=dataset_id,
-        df=df,
-        target_column=selection.target_column,
-        problem_type=selection.problem_type,
-        previously_excluded=excluded_columns
-    )
+    # 5. Generate a data-driven plan; prior name-based analysis exclusions
+    # remain advisory and do not silently override this selection.
+    feature_request = request or FeatureSelectionRequest()
+    request_values = feature_request.model_dump()
+    feature_selection_config = {
+        key: value
+        for key, value in request_values.items()
+        if key not in {
+            "included_features",
+            "excluded_features",
+            "approved_features",
+        }
+    }
+
+    try:
+        plan = build_ml_training_plan(
+            dataset_id=dataset_id,
+            df=df,
+            target_column=selection.target_column,
+            problem_type=selection.problem_type,
+            feature_selection_config=feature_selection_config,
+            included_features=feature_request.included_features,
+            excluded_features=feature_request.excluded_features,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
 
     return {
         "status": "success",
@@ -662,7 +697,8 @@ def generate_training_plan(
 @app.post("/api/v1/datasets/{dataset_id}/train")
 def train_dataset_models(
     dataset_id: str,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    request: FeatureSelectionRequest | None = Body(default=None),
 ):
     dataset = (
         db.query(Dataset)
@@ -690,51 +726,114 @@ def train_dataset_models(
         )
 
     try:
-        # 1. Fetch analysis exclusions
-        analysis = (
-            db.query(DatasetAnalysis)
-            .filter(DatasetAnalysis.dataset_id == dataset_id)
-            .order_by(DatasetAnalysis.created_at.desc())
-            .first()
+        logger.info(
+            "Training workflow started: dataset_id=%s selection_id=%s",
+            dataset_id,
+            selection.id,
         )
-
-        excluded_columns = []
-
-        if analysis:
-            excluded_columns = (
-                analysis.report
-                .get("ml_readiness", {})
-                .get("excluded_columns", [])
+        feature_request = request or FeatureSelectionRequest()
+        feature_selection_mode = feature_request.feature_selection_mode
+        if (
+            feature_selection_mode == "approval_based"
+            and feature_request.approved_features is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Approve a feature list before training in "
+                    "approval_based mode."
+                ),
+            )
+        if (
+            feature_selection_mode == "manual"
+            and feature_request.included_features is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Provide included_features before training in manual mode."
+                ),
             )
 
-        # 2. Download and load dataset
+        # 1. Download and load dataset
+        logger.info("Training workflow: downloading dataset %s", dataset_id)
         file_path = download_dataset(dataset.storage_uri)
+        logger.info("Training workflow: parsing dataset %s", dataset_id)
         df = load_dataset(file_path)
+        logger.info(
+            "Training workflow: dataset loaded dataset_id=%s rows=%d columns=%d",
+            dataset_id,
+            len(df),
+            len(df.columns),
+        )
 
-        # 3. Generate training plan
+        request_values = feature_request.model_dump()
+        feature_selection_config = {
+            key: value
+            for key, value in request_values.items()
+            if key not in {
+                "included_features",
+                "excluded_features",
+                "approved_features",
+            }
+        }
+        approved_features = (
+            feature_request.approved_features
+            if feature_selection_mode == "approval_based"
+            else feature_request.included_features
+            if feature_selection_mode == "manual"
+            else None
+        )
+
+        # 2. Recompute the same selection from the immutable uploaded dataset.
+        logger.info(
+            "Training workflow: selecting features dataset_id=%s mode=%s",
+            dataset_id,
+            feature_selection_mode,
+        )
         plan = build_ml_training_plan(
             dataset_id=dataset_id,
             df=df,
             target_column=selection.target_column,
             problem_type=selection.problem_type,
-            previously_excluded=excluded_columns
+            feature_selection_config=feature_selection_config,
+            included_features=approved_features,
+            excluded_features=feature_request.excluded_features,
         )
 
         if hasattr(plan, "model_dump"):
             plan = plan.model_dump()
+        feature_selection_report = plan.get("feature_selection", {})
+        logger.info(
+            "Training workflow: feature selection complete dataset_id=%s "
+            "selected=%d excluded=%d",
+            dataset_id,
+            len(feature_selection_report.get("selected_features", [])),
+            len(feature_selection_report.get("excluded_features", [])),
+        )
 
         # 4. Train candidate models
+        logger.info("Training workflow: fitting candidates dataset_id=%s", dataset_id)
         report, trained_models = train_models(
             df=df,
             training_plan=plan
         )
+        logger.info(
+            "Training workflow: candidate fitting complete dataset_id=%s "
+            "best_algorithm=%s",
+            dataset_id,
+            report["best_algorithm"],
+        )
         # Champion vs Challenger evaluation
+        logger.info("Training workflow: evaluating candidates dataset_id=%s", dataset_id)
         evaluation_report = evaluate_challengers(report)
+        logger.info("Training workflow: candidate evaluation complete dataset_id=%s", dataset_id)
 
         # Add evaluation details to the training report
         report["champion_evaluation"] = evaluation_report
 
         # 5. Log models in MLflow
+        logger.info("Training workflow: logging models to MLflow dataset_id=%s", dataset_id)
         mlflow_runs = log_training_results(
             dataset_id=dataset_id,
             training_plan=plan,
@@ -742,8 +841,14 @@ def train_dataset_models(
             trained_models=trained_models,
             drift_baseline=report.get("_drift_baseline", {})
         )
+        logger.info(
+            "Training workflow: MLflow logging complete dataset_id=%s runs=%d",
+            dataset_id,
+            len(mlflow_runs),
+        )
 
         # 6. Persist training results in PostgreSQL
+        logger.info("Training workflow: saving results dataset_id=%s", dataset_id)
         training_record = TrainingRun(
             dataset_id=dataset_id,
             selection_id=selection.id,
@@ -800,6 +905,13 @@ def train_dataset_models(
 
         db.add_all(candidate_records)
         db.commit()
+        logger.info(
+            "Training workflow complete: dataset_id=%s training_run_id=%s "
+            "candidates=%d",
+            dataset_id,
+            training_record.id,
+            len(candidate_records),
+        )
 
 
                 # 7. Return result
@@ -816,6 +928,13 @@ def train_dataset_models(
         db.rollback()
         raise
 
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
     except Exception as exc:
         db.rollback()
         logger.error("Model training failed (%s)", type(exc).__name__)
@@ -823,6 +942,138 @@ def train_dataset_models(
             status_code=500,
             detail="Model training failed.",
         ) from exc
+
+
+@app.post(
+    "/api/v1/datasets/{dataset_id}/training-jobs",
+    status_code=202,
+)
+def start_training_job(
+    dataset_id: str,
+    db: Session = Depends(get_db),
+    request: FeatureSelectionRequest | None = Body(default=None),
+):
+    dataset = (
+        db.query(Dataset)
+        .filter(Dataset.id == dataset_id)
+        .first()
+    )
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+
+    selection = (
+        db.query(TargetSelection)
+        .filter(TargetSelection.dataset_id == dataset_id)
+        .order_by(TargetSelection.created_at.desc())
+        .first()
+    )
+    if not selection:
+        raise HTTPException(
+            status_code=400,
+            detail="Please select a target before training.",
+        )
+
+    feature_request = request or FeatureSelectionRequest()
+    if (
+        feature_request.feature_selection_mode == "approval_based"
+        and feature_request.approved_features is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Approve a feature list before training in "
+                "approval_based mode."
+            ),
+        )
+    if (
+        feature_request.feature_selection_mode == "manual"
+        and feature_request.included_features is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide included_features before training in manual mode.",
+        )
+
+    job = create_job(db, dataset_id, feature_request.model_dump())
+    return {
+        **job_payload(job),
+        "message": "Training job accepted. Connect to its WebSocket for updates.",
+        "websocket_path": f"/api/v1/training-jobs/{job.id}/ws",
+    }
+
+
+@app.get("/api/v1/training-jobs/{job_id}")
+def get_training_job(job_id: str, db: Session = Depends(get_db)):
+    job = db.query(TrainingJob).filter(TrainingJob.id == job_id).first()
+    if job is None:
+        raise HTTPException(status_code=404, detail="Training job not found")
+    return job_payload(job)
+
+
+@app.websocket("/api/v1/training-jobs/{job_id}/ws")
+async def training_job_updates(websocket: WebSocket, job_id: str):
+    offered_protocols = websocket.scope.get("subprotocols", [])
+    credential = next(
+        (
+            protocol.removeprefix("token.")
+            for protocol in offered_protocols
+            if protocol.startswith("token.")
+        ),
+        "",
+    )
+    valid_token = any(
+        credential
+        and compare_digest(credential.encode("utf-8"), configured.encode("utf-8"))
+        for configured in (
+            settings.api_access_token,
+            settings.api_readonly_token,
+        )
+    )
+    if "automlops.v1" not in offered_protocols or not valid_token:
+        await websocket.close(code=1008)
+        return
+
+    db = SessionLocal()
+    try:
+        job = db.query(TrainingJob).filter(TrainingJob.id == job_id).first()
+        initial = job_payload(job) if job else None
+    finally:
+        db.close()
+    if initial is None:
+        await websocket.close(code=4404)
+        return
+
+    await websocket.accept(subprotocol="automlops.v1")
+    try:
+        await websocket.send_json(initial)
+        last_payload = initial
+        if initial["status"] in {"completed", "failed"}:
+            return
+        while True:
+            await asyncio.sleep(1)
+            db = SessionLocal()
+            try:
+                job = db.query(TrainingJob).filter(
+                    TrainingJob.id == job_id
+                ).first()
+                update = job_payload(job) if job else None
+            finally:
+                db.close()
+            if update is None:
+                await websocket.send_json({
+                    "job_id": job_id,
+                    "status": "failed",
+                    "message": "Training job status is no longer available.",
+                })
+                return
+            if update == last_payload:
+                continue
+            await websocket.send_json(update)
+            last_payload = update
+            if update["status"] in {"completed", "failed"}:
+                return
+    except WebSocketDisconnect:
+        logger.info("Training status WebSocket closed for job %s", job_id)
 
 
 @app.get("/api/v1/datasets/{dataset_id}/training-runs")
@@ -1443,6 +1694,81 @@ def predict_using_deployment(
         },
         "drift_monitoring": drift_monitoring
     }
+
+
+@app.post("/api/v1/deployments/{deployment_id}/predict/csv")
+async def predict_csv_using_deployment(
+    deployment_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    filename = file.filename or ""
+    if not filename.lower().endswith(".csv"):
+        await file.close()
+        raise HTTPException(
+            status_code=400,
+            detail="Only CSV files are supported.",
+        )
+
+    content = await file.read(MAX_PREDICTION_CSV_BYTES + 1)
+    await file.close()
+
+    if len(content) > MAX_PREDICTION_CSV_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Prediction CSV exceeds the 100 MiB upload limit.",
+        )
+
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded CSV is empty.",
+        )
+
+    try:
+        dataframe = pd.read_csv(io.BytesIO(content))
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to read CSV. Verify the file format and contents.",
+        ) from exc
+
+    if dataframe.empty:
+        raise HTTPException(
+            status_code=400,
+            detail="CSV contains no prediction records.",
+        )
+
+    if "prediction" in dataframe.columns:
+        raise HTTPException(
+            status_code=400,
+            detail="CSV already contains a 'prediction' column.",
+        )
+
+    records = json.loads(dataframe.to_json(orient="records"))
+    result = predict_using_deployment(
+        deployment_id,
+        PredictionRequest(records=records),
+        db,
+    )
+    predictions = result["prediction_result"].get("predictions")
+
+    if not isinstance(predictions, list) or len(predictions) != len(dataframe):
+        raise HTTPException(
+            status_code=502,
+            detail="Model serving returned an unexpected number of predictions.",
+        )
+
+    dataframe["prediction"] = predictions
+    output = dataframe.to_csv(index=False).encode("utf-8")
+    return StreamingResponse(
+        io.BytesIO(output),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="predictions.csv"',
+        },
+    )
+
 
 @app.get("/api/v1/deployments/{deployment_id}")
 def get_deployment_details(

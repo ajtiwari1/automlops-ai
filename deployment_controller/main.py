@@ -26,9 +26,11 @@ SERVING_PORT = 8001
 MANAGED_LABEL = "automlops.managed"
 DEPLOYMENT_LABEL = "automlops.deployment_id"
 MODEL_URI_LABEL = "automlops.model_uri"
+TEMP_VOLUME_LABEL = "automlops.temporary"
 LEGACY_LABEL = "automlops.legacy"
 LEGACY_CONTAINER_NAME = "automlops-model-serving"
 LEGACY_NETWORK_NAME = "automlops-legacy-network"
+LEGACY_TEMP_VOLUME_NAME = "automlops-model-serving-tmp"
 LEGACY_MODEL_URI = os.getenv("LEGACY_MODEL_URI", "")
 LEGACY_HOST_PORT = int(os.getenv("LEGACY_HOST_PORT", "8001"))
 
@@ -99,6 +101,10 @@ def deployment_network_name(deployment_id: str) -> str:
     return deployment_name(deployment_id)
 
 
+def deployment_temp_volume_name(deployment_id: str) -> str:
+    return f"{deployment_name(deployment_id)}-tmp"
+
+
 def ensure_network(client, name: str, labels: dict[str, str]):
     try:
         network = client.networks.get(name)
@@ -117,12 +123,30 @@ def ensure_network(client, name: str, labels: dict[str, str]):
     return network
 
 
+def ensure_temporary_volume(client, name: str, labels: dict[str, str]):
+    try:
+        volume = client.volumes.get(name)
+    except NotFound:
+        return client.volumes.create(
+            name=name,
+            labels={**labels, TEMP_VOLUME_LABEL: "true"},
+        )
+    volume_labels = volume.attrs.get("Labels", {})
+    if any(volume_labels.get(key) != value for key, value in labels.items()):
+        raise HTTPException(
+            status_code=409,
+            detail="A conflicting volume already uses this deployment name.",
+        )
+    return volume
+
+
 def serving_container_options(
     *,
     name: str,
     model_uri: str,
     host_port: int,
     network: str,
+    temporary_volume: str,
     labels: dict[str, str],
     deployment_id: str | None = None,
 ):
@@ -155,7 +179,12 @@ def serving_container_options(
         "read_only": True,
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
-        "tmpfs": {"/tmp": "rw,noexec,nosuid,size=64m"},
+        "volumes": {
+            temporary_volume: {
+                "bind": "/tmp",
+                "mode": "rw",
+            },
+        },
     }
 
 
@@ -168,12 +197,18 @@ def ensure_legacy_container(client):
             LEGACY_NETWORK_NAME,
             {LEGACY_LABEL: "true"},
         )
+        ensure_temporary_volume(
+            client,
+            LEGACY_TEMP_VOLUME_NAME,
+            {LEGACY_LABEL: "true"},
+        )
         return client.containers.run(
             **serving_container_options(
                 name=LEGACY_CONTAINER_NAME,
                 model_uri=LEGACY_MODEL_URI,
                 host_port=LEGACY_HOST_PORT,
                 network=LEGACY_NETWORK_NAME,
+                temporary_volume=LEGACY_TEMP_VOLUME_NAME,
                 labels={
                     LEGACY_LABEL: "true",
                     MODEL_URI_LABEL: LEGACY_MODEL_URI,
@@ -366,12 +401,22 @@ def create_container(deployment_id: str, spec: DeploymentSpec):
                 DEPLOYMENT_LABEL: normalized_id,
             },
         )
+        temp_volume_name = deployment_temp_volume_name(normalized_id)
+        ensure_temporary_volume(
+            client,
+            temp_volume_name,
+            {
+                MANAGED_LABEL: "true",
+                DEPLOYMENT_LABEL: normalized_id,
+            },
+        )
         container = client.containers.run(
             **serving_container_options(
                 name=container_name,
                 model_uri=spec.model_uri,
                 host_port=spec.host_port,
                 network=network_name,
+                temporary_volume=temp_volume_name,
                 deployment_id=normalized_id,
                 labels={
                     MANAGED_LABEL: "true",
@@ -411,10 +456,53 @@ def inspect_container(deployment_id: str):
 )
 def remove_container(deployment_id: str):
     client = docker_client()
-    container = get_owned_container(client, deployment_id)
     try:
-        container.remove(force=True)
-        client.networks.get(deployment_network_name(deployment_id)).remove()
+        try:
+            container = get_owned_container(client, deployment_id)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            container.remove(force=True)
+
+        try:
+            network = client.networks.get(
+                deployment_network_name(deployment_id)
+            )
+        except NotFound:
+            network = None
+        if network is not None:
+            labels = network.attrs.get("Labels", {})
+            if (
+                labels.get(MANAGED_LABEL) != "true"
+                or labels.get(DEPLOYMENT_LABEL) != str(UUID(deployment_id))
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Network is not owned by this deployment.",
+                )
+            network.remove()
+
+        try:
+            volume = client.volumes.get(
+                deployment_temp_volume_name(deployment_id)
+            )
+        except NotFound:
+            volume = None
+        if volume is not None:
+            labels = volume.attrs.get("Labels", {})
+            if (
+                labels.get(MANAGED_LABEL) != "true"
+                or labels.get(DEPLOYMENT_LABEL) != str(UUID(deployment_id))
+                or labels.get(TEMP_VOLUME_LABEL) != "true"
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Temporary volume is not owned by this deployment.",
+                )
+            volume.remove()
+    except HTTPException:
+        raise
     except APIError as exc:
         logger.error(
             "Could not remove deployment runtime resources (%s)",

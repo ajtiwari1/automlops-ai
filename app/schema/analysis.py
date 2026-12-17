@@ -57,8 +57,11 @@ class MLTrainingPlan(BaseModel):
 
     numerical_features: list[str] = Field(default_factory=list)
     categorical_features: list[str] = Field(default_factory=list)
+    datetime_features: list[str] = Field(default_factory=list)
 
     excluded_columns: list[str] = Field(default_factory=list)
+    feature_selection: dict[str, Any] = Field(default_factory=dict)
+    feature_selection_config: dict[str, Any] = Field(default_factory=dict)
 
     algorithms: list[str] = Field(default_factory=list)
 
@@ -76,6 +79,30 @@ class MLTrainingPlan(BaseModel):
     class_distribution: dict[str, int] = Field(
         default_factory=dict
     )
+
+
+class FeatureSelectionRequest(BaseModel):
+    enable_feature_selection: bool = True
+    missing_threshold: float = Field(default=0.5, ge=0, le=1)
+    correlation_threshold: float = Field(default=0.95, ge=0, le=1)
+    enable_identifier_detection: bool = True
+    enable_duplicate_detection: bool = True
+    enable_constant_detection: bool = True
+    enable_model_based_selection: bool = False
+    feature_selection_mode: str = "automatic"
+    included_features: list[str] | None = None
+    excluded_features: list[str] = Field(default_factory=list)
+    approved_features: list[str] | None = None
+
+    @field_validator("feature_selection_mode")
+    @classmethod
+    def validate_feature_selection_mode(cls, value):
+        allowed = {"automatic", "approval_based", "manual"}
+        if value not in allowed:
+            raise ValueError(
+                "feature_selection_mode must be automatic, approval_based, or manual."
+            )
+        return value
 
 
 class ModelApprovalRequest(BaseModel):

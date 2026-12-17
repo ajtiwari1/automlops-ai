@@ -1,9 +1,11 @@
+import io
 from types import SimpleNamespace
 
 import pytest
 import requests
 from pydantic import ValidationError
 from httpx import ASGITransport, AsyncClient
+from starlette.datastructures import UploadFile
 
 import main
 from models import Deployment, ModelRegistry
@@ -93,10 +95,86 @@ def test_prediction_rejects_empty_batch():
         PredictionRequest(records=[])
 
 
+@pytest.mark.asyncio
+async def test_csv_prediction_returns_rows_with_prediction_column(monkeypatch):
+    database = setup_prediction_dependencies(
+        monkeypatch,
+        [{"age": 34, "department": "Engineering"},
+         {"age": 27, "department": "Sales"}],
+    )
+    upload = UploadFile(
+        filename="employees.csv",
+        file=io.BytesIO(
+            b"age,department\n34,Engineering\n27,Sales\n"
+        ),
+    )
+
+    response = await main.predict_csv_using_deployment(
+        "deployment-1",
+        upload,
+        database,
+    )
+    body = b"".join(
+        [chunk async for chunk in response.body_iterator]
+    )
+    result = main.pd.read_csv(io.BytesIO(body))
+
+    assert response.media_type == "text/csv"
+    assert list(result.columns) == ["age", "department", "prediction"]
+    assert result.to_dict(orient="records") == [
+        {"age": 34, "department": "Engineering", "prediction": 0},
+        {"age": 27, "department": "Sales", "prediction": 0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_csv_prediction_rejects_existing_prediction_column():
+    upload = UploadFile(
+        filename="employees.csv",
+        file=io.BytesIO(b"age,prediction\n34,No\n"),
+    )
+
+    with pytest.raises(main.HTTPException) as error:
+        await main.predict_csv_using_deployment(
+            "deployment-1",
+            upload,
+            None,
+        )
+
+    assert error.value.status_code == 400
+    assert "already contains" in error.value.detail
+
+
+@pytest.mark.asyncio
+async def test_csv_prediction_rejects_non_csv_upload():
+    upload = UploadFile(
+        filename="employees.xlsx",
+        file=io.BytesIO(b"not a CSV"),
+    )
+
+    with pytest.raises(main.HTTPException) as error:
+        await main.predict_csv_using_deployment(
+            "deployment-1",
+            upload,
+            None,
+        )
+
+    assert error.value.status_code == 400
+    assert "Only CSV" in error.value.detail
+
+
 def test_dataset_upload_route_is_registered():
     upload_route = main.app.openapi()["paths"]["/api/v1/datasets/upload"]
 
     assert "post" in upload_route
+
+
+def test_csv_prediction_route_is_registered():
+    route = main.app.openapi()["paths"][
+        "/api/v1/deployments/{deployment_id}/predict/csv"
+    ]
+
+    assert "post" in route
 
 
 @pytest.mark.asyncio

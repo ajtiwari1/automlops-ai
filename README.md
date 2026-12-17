@@ -203,10 +203,16 @@ Resolve data-quality or target-selection problems before moving on.
 
 1. Choose **Training** in the sidebar.
 2. Select the dataset used in the previous step.
-3. Choose **Plan**. Review the target, feature count, algorithms, and
-   cross-validation folds. If the target or features are wrong, go back to
-   **Datasets**, correct the selection, and generate the plan again.
-4. Choose **Start training** and wait for the completion notification.
+3. Configure the feature-selection mode and thresholds, then choose
+   **Analyze features**. Review selected/excluded columns, exclusion reasons,
+   warnings, the target, algorithms, and cross-validation folds. In
+   **approval based** mode, explicitly approve the selected feature list before
+   training; in **manual** mode, choose the features yourself.
+4. Choose **Start training**. Training runs in the background; the Training
+   screen shows queued/running status and displays a completion or failure
+   message when the WebSocket receives the final update. The training worker
+   runs in a separate container so model memory use does not consume the API
+   container's memory limit.
 5. Select the completed row in **Training runs** to load its candidates.
    Compare each candidate's algorithm, rank, cross-validation metric and score,
    and approval status. Prefer the candidate that meets your evaluation
@@ -375,9 +381,30 @@ Use the returned `id` for subsequent steps:
 4. Start model training and comparison:
 
    ```sh
-   curl -X POST http://localhost:8000/api/v1/datasets/<dataset-id>/train \
+   curl -X POST http://localhost:8000/api/v1/datasets/<dataset-id>/training-jobs \
      -H 'Authorization: Bearer <API_ACCESS_TOKEN>'
    ```
+
+   The response contains a `job_id` and `websocket_path`. The console uses the
+   WebSocket for live status and falls back to `GET
+   /api/v1/training-jobs/{job_id}` if the connection drops. WebSocket clients
+   must offer `automlops.v1` and `token.<API_ACCESS_TOKEN>` as subprotocols;
+   the credential is not placed in the URL. The existing synchronous
+   `POST /api/v1/datasets/{dataset_id}/train` endpoint remains available for
+   compatibility.
+   Training job state is stored in PostgreSQL. The worker has a separate
+   memory limit configured with `TRAINING_WORKER_MEMORY_LIMIT` (default `3g`)
+   and a CPU limit configured with `TRAINING_WORKER_CPU_LIMIT` (default
+   `2.0`). If a worker restarts during training, the interrupted job is marked
+   failed and can be restarted from the console. Categorical features use
+   sparse one-hot encoding for compatible candidates. A
+   `HistGradientBoosting` candidate is skipped when its estimated dense training
+   matrix exceeds 512 MiB; other candidates continue normally.
+   For datasets with at least 100,000 training rows, cross-validation uses
+   three folds and Random Forest candidates use 50 trees to keep training
+   practical. Logs report each fold's start, completion time, and score.
+   To follow step-by-step worker progress, run
+   `docker compose logs -f --tail=100 training_worker`.
 
    The API also provides `GET /api/v1/analysis/{dataset_id}` and
    `GET /api/v1/analysis/{dataset_id}/history`.
@@ -411,6 +438,40 @@ approval workflow:
 The release route registers application-level model metadata only after an
 approved decision. This application registry is stored in PostgreSQL; it
 should not be assumed to perform MLflow Model Registry stage transitions.
+
+### Automatic feature selection
+
+The training planner analyzes feature values rather than excluding columns
+solely by name. It reports constant, duplicate, near-zero-variance,
+high-missingness, likely identifier, unusable, and exact target-copy features.
+Identifier candidates require both high uniqueness and structural evidence;
+high-cardinality categorical features are retained with a warning. Strong
+numeric correlations are reported but do not automatically remove either
+feature. The target column remains separate from the feature matrix.
+
+Selection modes are:
+
+- `automatic`: apply rule-based exclusions before training.
+- `approval_based`: review the recommendations, select features, and confirm
+  the list before training.
+- `manual`: explicitly choose included features; constant, duplicate,
+  unusable, and exact target-leaking columns cannot be selected.
+
+The missing-value and correlation thresholds, rule toggles, and optional
+held-out permutation importance are configurable in **Training**. Date
+features are converted to UTC epoch values; booleans and categoricals are
+imputed and encoded within the training pipeline. Preprocessing remains fitted
+inside each cross-validation fold. Permutation importance is computed only
+when enabled and is reported for review; low importance alone never removes a
+feature.
+
+Each training report stores the feature-selection configuration, final
+selected/excluded feature lists, reasons, warnings, and any importance scores.
+The same information is logged to MLflow as a
+`feature_selection/feature_selection_report.json` artifact. The original
+uploaded dataset is not modified. Identifier detection and target-leakage
+detection are conservative heuristics; review the report before approving a
+feature list.
 
 ## Deployment and predictions
 
@@ -454,7 +515,10 @@ Managed containers run in separate rootless Docker networks and use the fixed
 serving image, configured MLflow tracking URI, a restart policy, read-only
 filesystem, dropped capabilities, no-new-privileges, and resource caps of
 1 CPU and 2 GiB memory (`DEPLOYMENT_CPU_LIMIT` and `DEPLOYMENT_MEMORY_LIMIT`
-can be adjusted).
+can be adjusted). Model loading uses a deployment-specific Docker volume for
+temporary files, so MLflow can stage large
+model artifacts without consuming the serving container's memory limit. The
+temporary volume is removed with its deployment.
 
 For an existing installation, configure `API_READONLY_TOKEN` before applying
 the update. The Compose data/network changes recreate app containers but do not
@@ -493,6 +557,21 @@ Feature names and values must match the model's training schema. The response
 includes predictions, request monitoring (success/failure and latency), and a
 drift-monitoring result. View aggregate prediction metrics at
 `GET /api/v1/deployments/{deployment_id}/monitoring`.
+
+For batch files, upload a CSV to the CSV prediction endpoint. It returns a
+downloadable CSV containing the original rows and a `prediction` column:
+
+```sh
+curl -X POST \
+  http://localhost:8000/api/v1/deployments/<deployment-id>/predict/csv \
+  -H 'Authorization: ******' \
+  -F 'file=@records.csv' \
+  -o predictions.csv
+```
+
+The CSV must contain the model's feature columns, and the endpoint rejects
+files that already have a `prediction` column rather than overwriting data.
+Prediction CSV uploads are limited to 100 MiB.
 
 ## Drift monitoring
 

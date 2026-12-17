@@ -81,6 +81,56 @@ def log_training_results(
                     artifact_path="drift"
                 )
 
+                feature_selection = report.get(
+                    "feature_selection",
+                    training_plan.get("feature_selection", {}),
+                )
+                feature_selection_path = os.path.join(
+                    temp_dir,
+                    "feature_selection_report.json",
+                )
+                with open(feature_selection_path, "w") as file:
+                    json.dump(
+                        {
+                            "selected_features": training_plan.get(
+                                "feature_columns", []
+                            ),
+                            "excluded_features": feature_selection.get(
+                                "excluded_features", []
+                            ),
+                            "configuration": training_plan.get(
+                                "feature_selection_config",
+                                feature_selection.get("configuration", {}),
+                            ),
+                            "report": feature_selection,
+                        },
+                        file,
+                        indent=2,
+                        allow_nan=False,
+                    )
+
+                mlflow.log_artifact(
+                    feature_selection_path,
+                    artifact_path="feature_selection",
+                )
+
+                selection_config = training_plan.get(
+                    "feature_selection_config", {}
+                )
+                mlflow.log_params({
+                    "feature_selection_enabled": str(
+                        selection_config.get("enable_feature_selection", True)
+                    ),
+                    "feature_selection_mode": selection_config.get(
+                        "feature_selection_mode", "automatic"
+                    ),
+                    "selected_feature_count": len(
+                        training_plan.get("feature_columns", [])
+                    ),
+                    "excluded_feature_count": len(
+                        feature_selection.get("excluded_features", [])
+                    ),
+                })
 
             # Log model parameters
             estimator = model.named_steps["model"]
